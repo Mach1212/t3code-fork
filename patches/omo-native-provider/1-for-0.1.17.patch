@@ -2282,10 +2282,10 @@ index 00000000..60c17f10
 +}
 diff --git a/packages/provider-omo/src/server/driver.ts b/packages/provider-omo/src/server/driver.ts
 new file mode 100644
-index 00000000..13b017d7
+index 00000000..0a20cac3
 --- /dev/null
 +++ b/packages/provider-omo/src/server/driver.ts
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,208 @@
 +import {
 +  defaultProviderContinuationIdentity,
 +  type ProviderDriver,
@@ -2419,8 +2419,6 @@ index 00000000..13b017d7
 +      getSettings: snapshotSettings.getSettings,
 +      streamSettings: snapshotSettings.streamSettings,
 +      haveSettingsChanged: haveProviderSnapshotSettingsChanged,
-+      // A check starts a whole OmO session, so a healthy one is not checked again on its own.
-+      refreshOnInterval: (current) => current.status !== "ready",
 +      initialSnapshot: (current) =>
 +        buildInitialOmoSnapshot(current.provider).pipe(Effect.map(stampIdentity)),
 +      checkProvider: checkOmoProviderStatus(
