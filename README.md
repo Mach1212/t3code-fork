@@ -9,9 +9,10 @@ by itself: nobody merges anything here by hand.
 For each stable release of upstream, a [release here](../../releases) named
 `<upstream tag>-t3kube.<n>` with:
 
-- `t3-<version>-linux-x64.tar.gz`: upstream's own archive of that release, with its server
-  executable rebuilt from the release's source plus the changes in [`patches/`](patches). The
-  web client, the native modules and everything else in the archive are upstream's files.
+- `t3-<version>-linux-x64.tar.gz`: upstream's archive with the server executable and web
+  client rebuilt from the release's source plus the changes in [`patches/`](patches). Shared
+  packages can affect both, so any carried change rebuilds both. The native modules, resource
+  monitor and everything else stay upstream's.
 - `SHA256SUMS` for it.
 
 Its notes list what that build carries. [`builds.md`](builds.md) lists the builds.
@@ -37,7 +38,8 @@ now, runs [`build.sh`](build.sh) and publishes the result.
 - a folder with any other name is this fork's own, and is carried for as long as it is there.
   The first line of its file `title` names it in a build's notes;
 - the `.patch` files of a folder are tried in name order, and the first that applies and
-  leaves the packages it touches passing their typecheck and tests is used. Several files are
+  passes the release's scoped checks on the touched apps and packages and the tests of each
+  touched `packages/` workspace is used. Several files are
   the same change written for different releases.
 
 If no file of a folder fits a release, that run fails, GitHub notifies the owner, and no build
@@ -46,8 +48,10 @@ of that release appears until `patches/` changes. Earlier builds stay as they ar
 ## Changing what it carries
 
 - **Carry another change**: add `patches/<upstream PR number or a name>/1-<name>.patch`, a
-  `git diff` of the change against the release it is for. It may only change `apps/server` and
-  `packages`: nothing else is rebuilt.
+  `git diff` of the change against the release it is for. It may change only `apps/server`,
+  `apps/web` and `packages`. It can add a workspace package with tests and link it from other
+  packages with `workspace:*`. Leave `pnpm-lock.yaml` out: the build links the patched
+  workspace and rejects changes to existing pins or additions to the external dependency graph.
 - **A change does not fit a new release**: add a second file to its folder with the change
   written for that release.
 - **Stop carrying a change**: delete its folder. This is not needed once upstream ships a fix.

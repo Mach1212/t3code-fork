@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds one stable T3 Code release the way this fork ships it: upstream's own Linux x64
-# archive of that release, with its server executable rebuilt from the release's source plus
+# archive of that release, with its server and web client rebuilt from the release's source plus
 # the fixes in patches/. With no fix left to carry, the result is upstream's archive itself.
 #
 #   build.sh <tag> <out-dir>        for example: build.sh v0.1.9 out
@@ -41,11 +41,12 @@ cd "$work/src"
 # .repos holds vendored reference copies that no build reads.
 git sparse-checkout set --no-cone '/*' '!/.repos/'
 git checkout --quiet --detach "$tag"
-git config user.name "t3code-fork build"
-git config user.email "build@t3code-fork.invalid"
+tree=$(git write-tree)
 
 # The release's own tools, only once there is a fix to try: a release that needs none is not built.
 tools_ready=
+filters=(--filter 't3...' --filter '@t3tools/web...' --filter '@t3tools/desktop...'
+  --filter '@t3tools/scripts...' --filter '@t3tools/oxlint-plugin-t3code...')
 need_tools() {
   [ -z "$tools_ready" ] || return 0
   local node_wanted
@@ -54,17 +55,33 @@ need_tools() {
     echo "$tag builds with Node $node_wanted; this is $(node --version)." >&2
     exit 1
   fi
-  pnpm install --frozen-lockfile --filter 't3...' --filter '@t3tools/scripts...'
+  pnpm install --frozen-lockfile "${filters[@]}"
   export PATH="$PWD/node_modules/.bin:$PATH"
   tools_ready=yes
 }
 
 # A fix stands when it applies and the packages it touches still typecheck and pass their tests.
 stands() {
-  local dir
-  for dir in $(git diff --cached --name-only | sed -n 's#^\(packages/[^/]*\|apps/server\)/.*#\1#p' | sort -u); do
-    (cd "$dir" && node --run typecheck) > "$work/check.log" 2>&1 || return 1
-    case $dir in packages/*) (cd "$dir" && node --run test) > "$work/check.log" 2>&1 || return 1 ;; esac
+  local dir outside dirs
+  outside=$(git diff --cached --no-renames --name-only "$tree" | grep -v -E '^(apps/(server|web)|packages)/' || true)
+  if [ -n "$outside" ]; then
+    echo "A fix changes files this build does not rebuild: $outside" >&2
+    exit 1
+  fi
+
+  # Link new workspaces, but allow only additions to the lockfile's workspace importers.
+  say "link the patched workspace"
+  pnpm install --no-frozen-lockfile "${filters[@]}" || return 1
+  git diff -U0 "$tag" -- pnpm-lock.yaml | awk '
+    /^@@ / && !/@@ importers:$/ || /^-[^-]/ { print "Unexpected lockfile change:", $0; exit 1 }
+  ' || return 1
+
+  mapfile -t dirs < <(git diff --cached --no-renames --name-only "$tree" |
+    sed -n 's#^\(packages/[^/]*\|apps/server\|apps/web\)/.*#\1#p' | sort -u)
+  say "check ${dirs[*]}"
+  effect-tsgo vp check "${dirs[@]}" || return 1
+  for dir in "${dirs[@]}"; do
+    case $dir in packages/*) say "test $dir"; (cd "$dir" && node --run test) || return 1 ;; esac
   done
 }
 
@@ -112,22 +129,21 @@ for dir in "$here"/patches/*/; do
   need_tools
   fitted=
   for patch in "$dir"*.patch; do
-    rm -f "$work/check.log"
     if git apply --index --3way "$patch" > "$work/apply.log" 2>&1 &&
       [ -z "$(git diff --name-only --diff-filter=U)" ] && stands; then
       fitted=$(basename "$patch")
       break
     fi
     echo "$(basename "$patch") does not fit:"
-    tail -n 3 "$work/apply.log" "$work/check.log" 2> /dev/null | cut -c1-200 || true
-    git reset --quiet --hard
+    tail -n 3 "$work/apply.log" | cut -c1-200
+    git read-tree --reset -u "$tree"
     git clean --quiet -fd -- apps packages
   done
   if [ -z "$fitted" ]; then
     echo "No version of $what fits $tag. Add one to patches/$name/." >&2
     exit 3
   fi
-  git commit --quiet --no-verify -m "carry patches/$name ($fitted)"
+  tree=$(git write-tree)
   echo "carried as $fitted"
   echo "$entry" >> "$work/fixes.md"
   carried=$((carried + 1))
@@ -138,22 +154,28 @@ if [ "$carried" = 0 ]; then
   cp "$work/$archive" "$out/$archive"
   echo "Upstream's own archive of $tag, unchanged: there is no fix left to carry." > "$out/notes.md"
 else
-  # Only the server executable is rebuilt; the web client and the rest stay upstream's.
-  outside=$(git diff --name-only "$tag" HEAD | grep -v -E '^(apps/server|packages)/' || true)
-  if [ -n "$outside" ]; then
-    echo "A fix changes files this build does not rebuild: $outside" >&2
-    exit 1
-  fi
-
-  say "the server executable, from $tag with $carried fix(es)"
-  # T3 Connect's public settings, as upstream publishes them for builds outside its own pipeline.
-  cp .env.example .env
-  node scripts/update-release-package-versions.ts "$version"
-  T3CODE_TELEMETRY_CHANNEL=dev node apps/server/scripts/cli.ts build-exe
-
-  say "upstream's archive with that executable in it"
+  say "the web client, from $tag with $carried fix(es)"
   mkdir "$work/unpacked"
   tar -xzf "$work/$archive" -C "$work/unpacked"
+  client=$work/unpacked/$stem/client
+  # The release also ships public relay tracing settings not in .env.example.
+  cp .env.example .env
+  grep -hoE 'VITE_RELAY_OTLP_TRACES_(URL|DATASET|TOKEN):`[^`]+`' "$client"/assets/*.js |
+    sort -u | sed 's/:`/=/;s/`$//' >> .env
+  node scripts/update-release-package-versions.ts "$version"
+  export T3CODE_TELEMETRY_CHANNEL=dev T3CODE_DESKTOP_UPDATE_REPOSITORY=$upstream
+  vp run --filter t3 build
+  node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+  # Upstream's artifact transfer omits hidden files except the Vite manifest.
+  rm -rf "$client"
+  mv apps/server/dist/client "$client"
+  find "$client" -mindepth 1 -name '.*' ! -name .vite -prune -exec rm -rf {} +
+  find "$client" -name '*.map' -delete
+
+  say "the server executable"
+  node apps/server/scripts/cli.ts build-exe
+
+  say "upstream's archive with that executable and client in it"
   cp apps/server/dist-exe/t3 "$work/unpacked/$stem/t3"
   # As upstream's own packaging does: the executable finds libatomic in lib/ beside it.
   patchelf --set-rpath '$ORIGIN/lib' "$work/unpacked/$stem/t3"
@@ -163,7 +185,7 @@ else
 
   say "upstream's smoke test of an archive"
   node scripts/smoke-cli-archive.ts --archive "$out/$archive" --expect-version "$version"
-  echo "Upstream's archive of $tag, with its server executable rebuilt from $tag plus these fixes:" > "$out/notes.md"
+  echo "Upstream's archive of $tag, with its server and web client rebuilt from $tag plus these fixes:" > "$out/notes.md"
 fi
 { echo; cat "$work/fixes.md"; } >> "$out/notes.md"
 
