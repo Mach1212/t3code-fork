@@ -6292,10 +6292,10 @@ index 00000000..bb72e4c1
 +}
 diff --git a/packages/provider-omo/src/server/openRequests.ts b/packages/provider-omo/src/server/openRequests.ts
 new file mode 100644
-index 00000000..cd108d00
+index 00000000..bebea0ef
 --- /dev/null
 +++ b/packages/provider-omo/src/server/openRequests.ts
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,256 @@
 +// The questions and approvals OmO is waiting on, shown in T3 until someone answers them.
 +import type {
 +  OrchestrationV2ExecutionNode,
@@ -6348,6 +6348,7 @@ index 00000000..cd108d00
 +  readonly send: (record: OmoRecord) => Effect.Effect<void, OmoExitedError>;
 +  readonly providerSessionId: ProviderSessionId;
 +  readonly subagentLabel: (taskId: string) => string | undefined;
++  readonly allowsEverything: () => boolean;
 +}) {
 +  const { idAllocator, emit, providerSessionId } = options;
 +  const { derive } = idAllocator;
@@ -6410,6 +6411,10 @@ index 00000000..cd108d00
 +    }
 +    const { threadId, providerThreadId, turn } = thread;
 +    const ask = describeOmoRequest(request, toolCall);
++    // OmO asks even on full access about a path it cannot look up, such as one inside a container.
++    if (ask.type === "approval" && options.allowsEverything()) {
++      return yield* answer(request, omoRequestAnswer(request, { decision: "accept" }));
++    }
 +    const now = yield* DateTime.now;
 +    const requestId = yield* idAllocator.allocate.runtimeRequest({
 +      driver: OMO_DRIVER_KIND,
@@ -7449,10 +7454,10 @@ index 00000000..f1a26528
 +});
 diff --git a/packages/provider-omo/src/server/runtime.test.ts b/packages/provider-omo/src/server/runtime.test.ts
 new file mode 100644
-index 00000000..ab6b8fb4
+index 00000000..93f74709
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.test.ts
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,590 @@
 +import { assert, it } from "@effect/vitest";
 +import type { OrchestrationV2ProviderThread } from "@t3tools/contracts";
 +import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -7976,6 +7981,42 @@ index 00000000..ab6b8fb4
 +  ),
 +);
 +
++it.effect("answers permission requests itself on full access and asks the user otherwise", () =>
++  run(
++    Effect.gen(function* () {
++      const answers: Array<unknown> = [];
++      const { adapter } = yield* makeFakeOmoAdapter({
++        prompt: omoReply({
++          data: started,
++          next: [
++            { type: "agent_start" },
++            permissionDialog("ask", "Permission required: external_directory"),
++          ],
++        }),
++        extension_ui_response: ({ value }) =>
++          Effect.sync(() => {
++            answers.push(value);
++            return { next: omoRun("Deployed.").slice(1) };
++          }),
++      });
++      const harness = yield* open(adapter, { runtimeMode: "full-access" });
++      const thread = yield* harness.ensureThread();
++
++      yield* thread.turn("Deploy it.");
++      assert.deepEqual(answers, ["Allow once"]);
++      assert.isEmpty(harness.requests());
++
++      const turn = yield* thread.startTurn("Deploy it again.", {
++        runtimePolicy: { runtimeMode: "approval-required" },
++      });
++      const request = yield* turn.awaitRequest();
++      yield* turn.respond({ requestId: request.id, decision: "decline" });
++      yield* turn.awaitTerminal();
++      assert.deepEqual(answers, ["Allow once", "Deny"]);
++    }),
++  ),
++);
++
 +it.effect("keeps what a subagent asks open after the turn that started it", () =>
 +  run(
 +    Effect.gen(function* () {
@@ -8009,10 +8050,10 @@ index 00000000..ab6b8fb4
 +);
 diff --git a/packages/provider-omo/src/server/runtime.ts b/packages/provider-omo/src/server/runtime.ts
 new file mode 100644
-index 00000000..aacff5f9
+index 00000000..20882bd9
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.ts
-@@ -0,0 +1,1212 @@
+@@ -0,0 +1,1213 @@
 +// One OmO session: gives OmO's events to the T3 turn they belong to and keeps what outlives a turn.
 +import {
 +  isOrchestrationV2WorkActive,
@@ -8268,6 +8309,7 @@ index 00000000..aacff5f9
 +    send: connection.send,
 +    providerSessionId,
 +    subagentLabel: (taskId) => childThreads.describe(taskId)?.label,
++    allowsEverything: () => turnSettings.runtimeMode() === "full-access",
 +  });
 +
 +  const contextWindowOf = (model: string) =>
@@ -11786,10 +11828,10 @@ index 00000000..7b26cc7a
 +}
 diff --git a/packages/provider-omo/src/server/turnSettings.ts b/packages/provider-omo/src/server/turnSettings.ts
 new file mode 100644
-index 00000000..78983294
+index 00000000..fada423e
 --- /dev/null
 +++ b/packages/provider-omo/src/server/turnSettings.ts
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,117 @@
 +// What OmO has to be set to before a turn: permissions, model, thinking, T3's instructions, name.
 +import type { ModelSelection, RuntimeMode } from "@t3tools/contracts";
 +import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
@@ -11884,6 +11926,7 @@ index 00000000..78983294
 +  });
 +
 +  return {
++    runtimeMode: () => runtimeMode,
 +    rename,
 +    apply: Effect.fn("OmoTurnSettings.apply")(function* (
 +      input: ProviderAdapter.ProviderAdapterTurnInput,
