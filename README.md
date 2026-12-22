@@ -23,6 +23,8 @@ When nothing is left to carry, the release holds upstream's archive unchanged.
 
 - **Fixes that upstream has merged or replaced, until a stable release has them.** Their folders
   in `patches/` are named by the number of the pull request on upstream.
+- **[OmO Native](patches/omo-native-provider) as a provider**, beside Codex, Claude Code and the
+  others. It is this fork's own.
 
 ## How it follows upstream
 
