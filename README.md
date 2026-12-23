@@ -14,10 +14,13 @@ For each stable release of upstream, a [release here](../../releases) named
   packages can affect both, so any carried change rebuilds both. The native modules, resource
   monitor and everything else stay upstream's.
 - `SHA256SUMS` for it.
+- `T3-Code-<version>-x64.zip`, with a `.sha256`: the desktop app for Intel Macs, built from the
+  same source. It is not signed with an Apple certificate, so it does not update itself, and
+  macOS blocks a copy that a browser downloaded; one that `curl` downloaded opens.
 
 Its notes list what that build carries. [`builds.md`](builds.md) lists the builds.
 
-When nothing is left to carry, the release holds upstream's archive unchanged.
+When nothing is left to carry, the release holds upstream's Linux archive unchanged.
 
 ## What it carries
 
@@ -30,7 +33,9 @@ When nothing is left to carry, the release holds upstream's archive unchanged.
 
 [A workflow](.github/workflows/follow-upstream.yml) runs every three hours. It asks upstream
 for its latest stable release and, if this fork has no build of it with what `patches/` holds
-now, runs [`build.sh`](build.sh) and publishes the result.
+now, runs [`build.sh`](build.sh) and publishes the result. Then
+[`build-mac.sh`](build-mac.sh) builds the Mac app on a Mac and adds it to that release. If that
+fails, the release stays as it is, without a Mac app until the failed job is run again.
 
 `patches/` has one folder per change. For a release:
 
@@ -58,7 +63,7 @@ of that release appears until `patches/` changes. Earlier builds stay as they ar
   written for that release.
 - **Stop carrying a change**: delete its folder. This is not needed once upstream ships a fix.
 
-A change to `patches/` or `build.sh` makes the next run build the latest release again, as
+A change to `patches/` or a build script makes the next run build the latest release again, as
 build `n+1`. To build another release, run the workflow by hand with its tag.
 
 ## Branches

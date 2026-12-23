@@ -5,7 +5,8 @@
 #
 #   build.sh <tag> <out-dir>        for example: build.sh v0.1.9 out
 #
-# Writes <out-dir>/t3-<version>-linux-x64.tar.gz, SHA256SUMS and notes.md.
+# Writes <out-dir>/t3-<version>-linux-x64.tar.gz, SHA256SUMS and notes.md, and source.patch:
+# the fixes it carries as one diff, for build-mac.sh.
 # Exit 3 means a fix does not fit this release; any other failure is the build's.
 #
 # Needs git, curl, jq, tar, patchelf, pnpm and the Node the release names in package.json.
@@ -148,6 +149,7 @@ for dir in "$here"/patches/*/; do
   echo "$entry" >> "$work/fixes.md"
   carried=$((carried + 1))
 done
+git diff --binary "$tag" "$tree" > "$out/source.patch"
 
 if [ "$carried" = 0 ]; then
   say "nothing to carry: upstream's archive as it is"

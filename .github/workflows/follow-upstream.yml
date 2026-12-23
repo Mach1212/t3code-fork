@@ -1,7 +1,8 @@
 name: Follow upstream's stable releases
 
 # When upstream has a stable release that this fork has not built with its current fixes,
-# build it (build.sh) and publish it as a release here.
+# build it (build.sh) and publish it as a release here. Then add the app for Intel Macs to that
+# release (build-mac.sh).
 on:
   schedule:
     - cron: "17 */3 * * *"
@@ -27,6 +28,12 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      tag: ${{ steps.plan.outputs.tag }}
+      name: ${{ steps.plan.outputs.name }}
+      node: ${{ steps.plan.outputs.node }}
+      pnpm: ${{ steps.plan.outputs.pnpm }}
     steps:
       - uses: actions/checkout@v6
 
@@ -39,7 +46,7 @@ jobs:
           latest=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
           tag=${TAG_INPUT:-$latest}
           # A build is made of the release, the fixes and the recipe.
-          key=$(git rev-parse HEAD:patches HEAD:build.sh | sha256sum | cut -c1-16)
+          key=$(git rev-parse HEAD:patches HEAD:build.sh HEAD:build-mac.sh | sha256sum | cut -c1-16)
           builds=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate |
             jq -r --arg prefix "$tag-t3kube." --arg key "build-key: $key" \
               '.[] | select(.tag_name | startswith($prefix)) | "\(.tag_name) \((.body // "") | contains($key))"')
@@ -88,8 +95,15 @@ jobs:
           echo "code=$code" >> "$GITHUB_OUTPUT"
           exit "$code"
 
+      - name: Hand the fixes to the Mac build
+        if: steps.plan.outputs.build == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: source.patch
+          path: out/source.patch
+
       # A fix that does not fit fails this run once. The draft keeps later runs from failing
-      # again until patches/ or build.sh changes.
+      # again until patches/ or a build script changes.
       - name: Remember a fix that does not fit this release
         if: failure() && steps.build.outputs.code == '3'
         env:
@@ -123,3 +137,42 @@ jobs:
           git commit --quiet -m "build $NAME"
           git pull --quiet --rebase
           git push --quiet
+
+  # After the release is out, so that a failure here never holds up the Linux build. The release
+  # then has no Mac app until this job is run again.
+  mac:
+    needs: build
+    if: needs.build.outputs.build == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.build.outputs.node }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: source.patch
+
+      - name: Build
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          PNPM: ${{ needs.build.outputs.pnpm }}
+        run: |
+          npm install --global --silent "pnpm@$PNPM"
+          ./build-mac.sh "$TAG" source.patch out
+
+      - name: What the launch check saw
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: launch-check
+          path: out/launch-check
+          if-no-files-found: ignore
+
+      - name: Add it to the release
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+        run: gh release upload "$NAME" out/*.zip out/*.sha256 --clobber
