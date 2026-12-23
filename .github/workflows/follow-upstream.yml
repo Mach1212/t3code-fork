@@ -32,6 +32,7 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       tag: ${{ steps.plan.outputs.tag }}
       name: ${{ steps.plan.outputs.name }}
+      latest: ${{ steps.plan.outputs.latest }}
       node: ${{ steps.plan.outputs.node }}
       pnpm: ${{ steps.plan.outputs.pnpm }}
     steps:
@@ -158,11 +159,13 @@ jobs:
 
       - name: Build
         env:
-          TAG: ${{ needs.build.outputs.tag }}
+          NAME: ${{ needs.build.outputs.name }}
           PNPM: ${{ needs.build.outputs.pnpm }}
+          MAC_SIGNING_P12: ${{ secrets.MAC_SIGNING_P12 }}
+          MAC_SIGNING_PASSWORD: ${{ secrets.MAC_SIGNING_PASSWORD }}
         run: |
           npm install --global --silent "pnpm@$PNPM"
-          ./build-mac.sh "$TAG" source.patch out
+          ./build-mac.sh "$NAME" source.patch out
 
       - name: What the launch check saw
         if: failure()
@@ -176,3 +179,19 @@ jobs:
         env:
           NAME: ${{ needs.build.outputs.name }}
         run: gh release upload "$NAME" out/*.zip out/*.sha256 --clobber
+
+      # Installed apps read this file, so they hear of a build only once its archive is there.
+      - name: Offer it to the installed apps
+        if: needs.build.outputs.latest == 'true'
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --quiet --rebase
+          mkdir -p mac
+          cp out/latest-mac.yml mac/latest-mac.yml
+          git add mac/latest-mac.yml
+          git commit --quiet -m "offer $NAME to the Mac app"
+          git push --quiet
