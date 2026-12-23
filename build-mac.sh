@@ -78,7 +78,7 @@ env -u GITHUB_REPOSITORY -u T3CODE_DESKTOP_UPDATE_REPOSITORY \
 ditto -x -k "release/$archive" "$work/app"
 app=$(ls -d "$work/app/"*.app)
 executable="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
-lipo -verify_arch "$(uname -m)" "$executable"
+lipo "$executable" -verify_arch "$(uname -m)"
 
 say "where it looks for updates, and its signature"
 cat > "$app/Contents/Resources/app-update.yml" << YML
