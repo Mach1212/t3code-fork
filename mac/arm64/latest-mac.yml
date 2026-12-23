@@ -1,0 +1,8 @@
+version: 0.1.17-t3kube.8
+files:
+  - url: https://github.com/Mach1212/t3code-fork/releases/download/v0.1.17-t3kube.8/T3-Code-0.1.17-t3kube.8-arm64.zip
+    sha512: M7XlDt8pF3NvdE7jBfhcmzrroHaQTGOxPiB+CLU9R4dv9k6ceK8M64Hfqrwya8uYTOzjU/vQR5Ur+BcNILq7vA==
+    size: 246982234
+path: https://github.com/Mach1212/t3code-fork/releases/download/v0.1.17-t3kube.8/T3-Code-0.1.17-t3kube.8-arm64.zip
+sha512: M7XlDt8pF3NvdE7jBfhcmzrroHaQTGOxPiB+CLU9R4dv9k6ceK8M64Hfqrwya8uYTOzjU/vQR5Ur+BcNILq7vA==
+releaseDate: '2026-12-23T21:09:48.000Z'
