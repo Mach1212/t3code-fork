@@ -7454,10 +7454,10 @@ index 00000000..f1a26528
 +});
 diff --git a/packages/provider-omo/src/server/runtime.test.ts b/packages/provider-omo/src/server/runtime.test.ts
 new file mode 100644
-index 00000000..93f74709
+index 00000000..66481961
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.test.ts
-@@ -0,0 +1,590 @@
+@@ -0,0 +1,620 @@
 +import { assert, it } from "@effect/vitest";
 +import type { OrchestrationV2ProviderThread } from "@t3tools/contracts";
 +import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -7857,6 +7857,36 @@ index 00000000..93f74709
 +  ),
 +);
 +
++it.effect("marks an answer as final when OmO makes the agent go on after it", () =>
++  run(
++    Effect.gen(function* () {
++      const { adapter } = yield* makeFakeOmoAdapter({
++        // What OmO sends when an answer leaves todo items open: a second run before it settles.
++        prompt: omoReply({
++          data: started,
++          next: [...omoRun("Here are the screenshots.").slice(0, -1), ...omoRun("All ticked off.")],
++        }),
++      });
++      const harness = yield* open(adapter);
++      const thread = yield* harness.ensureThread();
++
++      const { turn } = yield* thread.turn("Send screenshots.");
++
++      assert.deepEqual(
++        harness
++          .turnItems(turn)
++          .flatMap((item) =>
++            item.type === "assistant_message" ? [[item.text, item.status, item.phase]] : [],
++          ),
++        [
++          ["Here are the screenshots.", "completed", "final_answer"],
++          ["All ticked off.", "completed", undefined],
++        ],
++      );
++    }),
++  ),
++);
++
 +it.effect("tells how much a compaction saved", () =>
 +  run(
 +    Effect.gen(function* () {
@@ -8050,10 +8080,10 @@ index 00000000..93f74709
 +);
 diff --git a/packages/provider-omo/src/server/runtime.ts b/packages/provider-omo/src/server/runtime.ts
 new file mode 100644
-index 00000000..20882bd9
+index 00000000..f3511e4f
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.ts
-@@ -0,0 +1,1213 @@
+@@ -0,0 +1,1216 @@
 +// One OmO session: gives OmO's events to the T3 turn they belong to and keeps what outlives a turn.
 +import {
 +  isOrchestrationV2WorkActive,
@@ -8620,10 +8650,13 @@ index 00000000..20882bd9
 +    const { view } = active;
 +    switch (event.type) {
 +      case "run_started":
++        // OmO makes the agent go on after its answer, e.g. when it left todo items open.
++        yield* view.keepClosingReply;
 +        view.progress.runStarted();
 +        return;
 +      case "run_ended":
 +        if (event.willRetry) return;
++        if (!event.aborted && event.failure === undefined) view.endRun();
 +        active.isAborted = event.aborted;
 +        active.failure =
 +          event.failure === undefined
@@ -11033,10 +11066,10 @@ index 00000000..3069248b
 +});
 diff --git a/packages/provider-omo/src/server/turn.ts b/packages/provider-omo/src/server/turn.ts
 new file mode 100644
-index 00000000..c593e74a
+index 00000000..1debdccc
 --- /dev/null
 +++ b/packages/provider-omo/src/server/turn.ts
-@@ -0,0 +1,648 @@
+@@ -0,0 +1,672 @@
 +// Shows one T3 turn: what OmO's runs in it write, think and call, as T3 timeline items.
 +import type {
 +  NodeId,
@@ -11086,6 +11119,7 @@ index 00000000..c593e74a
 +  isShown: boolean;
 +  isComplete: boolean;
 +  isFlushScheduled: boolean;
++  isFinalAnswer: boolean;
 +}
 +
 +interface OpenTool {
@@ -11233,6 +11267,7 @@ index 00000000..c593e74a
 +      ...base,
 +      title: null,
 +      type: "assistant_message",
++      ...(item.isFinalAnswer ? { phase: "final_answer" } : {}),
 +      messageId,
 +      text: item.text,
 +      streaming,
@@ -11298,6 +11333,7 @@ index 00000000..c593e74a
 +        isShown: false,
 +        isComplete: false,
 +        isFlushScheduled: false,
++        isFinalAnswer: false,
 +      };
 +      stream.set(nativeItemId, item);
 +      itemOrdinal(nativeItemId);
@@ -11315,6 +11351,25 @@ index 00000000..c593e74a
 +        if (event.text !== "") item.text = event.text;
 +        yield* completeStreamItem(item);
 +    }
++  });
++
++  /** The reply OmO ended its latest run on. */
++  let closingReply: StreamItem | undefined;
++  const endRun = () => {
++    const latestMessage = `${turnKey}:message:${messageCount}:`;
++    closingReply = [...stream.values()].findLast(
++      ({ kind, isShown, nativeItemId }) =>
++        kind === "assistant_message" && isShown && nativeItemId.startsWith(latestMessage),
++    );
++  };
++
++  /** T3 folds every reply of a turn but its last away, except those marked as a final answer. */
++  const keepClosingReply = Effect.suspend(() => {
++    if (closingReply === undefined) return Effect.void;
++    const answer = closingReply;
++    closingReply = undefined;
++    answer.isFinalAnswer = true;
++    return showStreamItem(answer);
 +  });
 +
 +  const tools = new Map<string, OpenTool>();
@@ -11662,6 +11717,8 @@ index 00000000..c593e74a
 +    },
 +    showMessagePart,
 +    completeStream,
++    endRun,
++    keepClosingReply,
 +    startTool,
 +    endTool,
 +    endOpenTools,
