@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Builds the desktop app of one of this fork's builds for Intel Macs, with the fork's fixes.
-# Upstream has no server archive for them, only this app, so it is built whole from source.
+# Build the fork’s desktop app from source for the current Mac.
 #
 #   build-mac.sh <name> <source.patch> <out-dir>     for example: build-mac.sh v0.1.17-t3kube.6 ...
 #
 # <source.patch> is what build.sh wrote for the same build: the fixes it carried, as one diff.
-# Writes <out-dir>/T3-Code-<version>-x64.zip, its .sha256 and latest-mac.yml.
+# Writes <out-dir>/T3-Code-<version>-<arch>.zip, its .sha256 and latest-mac.yml.
 #
-# The app updates itself from this fork: it reads mac/latest-mac.yml of the branch t3kube, and
+# The app updates itself from this fork: it reads the matching feed on t3kube, and
 # macOS installs a build only when the certificate of the one before signed it too. The
 # certificate is this fork's own, not Apple's: its key is in the secrets MAC_SIGNING_P12 (base64)
 # and MAC_SIGNING_PASSWORD, and a build signed with another one has to be installed by hand.
 #
-# Needs an Intel Mac with Xcode 26, Rust, pnpm and the Node the release names in package.json.
+# Needs a Mac with Xcode 26, Rust, pnpm and the Node the release names in package.json.
 set -euo pipefail
 
 usage='usage: build-mac.sh <name> <source.patch> <out-dir>'
@@ -27,7 +26,13 @@ fork=Mach1212/t3code-fork
 tag=${name%-t3kube.*}
 # The app's own version counts the fork's builds, so that it sees the next one as newer.
 version=${name#v}
-archive=T3-Code-$version-x64.zip
+# Keep the original feed for existing Intel installations.
+case $(uname -m) in
+  x86_64) arch=x64; feed=mac ;;
+  arm64) arch=arm64; feed=mac/arm64 ;;
+  *) echo "Unsupported Mac architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+archive=T3-Code-$version-$arch.zip
 work=$(mktemp -d)
 keychain=$work/signing.keychain-db
 cleanup() {
@@ -68,15 +73,17 @@ T3CODE_TELEMETRY_CHANNEL=dev T3CODE_DESKTOP_UPDATE_REPOSITORY=$fork vp run build
 say "the app"
 # Either name would give it upstream's kind of update feed.
 env -u GITHUB_REPOSITORY -u T3CODE_DESKTOP_UPDATE_REPOSITORY \
-  node scripts/build-desktop-artifact.ts --platform mac --target zip --arch x64 \
+  node scripts/build-desktop-artifact.ts --platform mac --target zip --arch "$arch" \
   --build-version "$version" --skip-build --verbose
 ditto -x -k "release/$archive" "$work/app"
 app=$(ls -d "$work/app/"*.app)
+executable="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+lipo -verify_arch "$(uname -m)" "$executable"
 
 say "where it looks for updates, and its signature"
 cat > "$app/Contents/Resources/app-update.yml" << YML
 provider: generic
-url: https://raw.githubusercontent.com/$fork/t3kube/mac
+url: https://raw.githubusercontent.com/$fork/t3kube/$feed
 updaterCacheDirName: t3code-updater
 YML
 password=$(openssl rand -hex 16)
@@ -98,7 +105,7 @@ codesign --verify --deep --strict \
 
 say "upstream's launch check of the app"
 node scripts/smoke-desktop-app.ts --artifacts-dir "$out/launch-check" \
-  --executable "$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+  --executable "$executable"
 
 say "the archive and the update file that names it"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$out/$archive"

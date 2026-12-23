@@ -14,8 +14,9 @@ For each stable release of upstream, a [release here](../../releases) named
   packages can affect both, so any carried change rebuilds both. The native modules, resource
   monitor and everything else stay upstream's.
 - `SHA256SUMS` for it.
-- `T3-Code-<version>-t3kube.<n>-x64.zip`, with a `.sha256`: the desktop app for Intel Macs, built
-  from the same source. It updates itself to this fork's newest build. It is signed with a
+- `T3-Code-<version>-t3kube.<n>-arm64.zip` for Apple Silicon and
+  `T3-Code-<version>-t3kube.<n>-x64.zip` for Intel, each with a `.sha256`. Each app updates
+  itself to this fork's newest build for its architecture. It is signed with a
   certificate of this fork's own, not with one of Apple's: macOS blocks a copy that a browser
   downloaded (one that `curl` downloaded opens), and asks for the Mac's password once after each
   update, before the app may use the key it keeps in the keychain.
@@ -36,10 +37,10 @@ When nothing is left to carry, the release holds upstream's Linux archive unchan
 [A workflow](.github/workflows/follow-upstream.yml) runs every three hours. It asks upstream
 for its latest stable release and, if this fork has no build of it with what `patches/` holds
 now, runs [`build.sh`](build.sh) and publishes the result. Then
-[`build-mac.sh`](build-mac.sh) builds the Mac app on a Mac, adds it to that release and names it in
-[`mac/latest-mac.yml`](mac/latest-mac.yml), where the installed apps look for updates. If that
-fails, the release stays as it is, without a Mac app until the failed job is run again, and the
-installed apps stay on the build before.
+[`build-mac.sh`](build-mac.sh) builds, signs and launch-tests each Mac app on its native runner.
+Once both archives are on the release, the workflow updates the Intel feed
+(`mac/latest-mac.yml`) and the Apple Silicon feed (`mac/arm64/latest-mac.yml`) together.
+If a Mac build fails, rerun the failed jobs. Both feeds stay on the previous build until then.
 
 `patches/` has one folder per change. For a release:
 

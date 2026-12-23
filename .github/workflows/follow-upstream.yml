@@ -1,7 +1,7 @@
 name: Follow upstream's stable releases
 
 # When upstream has a stable release that this fork has not built with its current fixes,
-# build it (build.sh) and publish it as a release here. Then add the app for Intel Macs to that
+# build it (build.sh) and publish it as a release here. Then add Intel and Apple Silicon apps to that
 # release (build-mac.sh).
 on:
   schedule:
@@ -139,12 +139,20 @@ jobs:
           git pull --quiet --rebase
           git push --quiet
 
-  # After the release is out, so that a failure here never holds up the Linux build. The release
-  # then has no Mac app until this job is run again.
+  # After the release is out, so that a failure here never holds up the Linux build. The update
+  # feeds advance together once both signed apps are available.
   mac:
     needs: build
     if: needs.build.outputs.build == 'true'
-    runs-on: macos-26-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26-intel
+            arch: x64
+          - runner: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
@@ -166,12 +174,13 @@ jobs:
         run: |
           npm install --global --silent "pnpm@$PNPM"
           ./build-mac.sh "$NAME" source.patch out
+          test -s "out/T3-Code-${NAME#v}-${{ matrix.arch }}.zip"
 
       - name: What the launch check saw
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: launch-check
+          name: launch-check-${{ matrix.arch }}
           path: out/launch-check
           if-no-files-found: ignore
 
@@ -180,18 +189,38 @@ jobs:
           NAME: ${{ needs.build.outputs.name }}
         run: gh release upload "$NAME" out/*.zip out/*.sha256 --clobber
 
-      # Installed apps read this file, so they hear of a build only once its archive is there.
-      - name: Offer it to the installed apps
+      - uses: actions/upload-artifact@v7
         if: needs.build.outputs.latest == 'true'
+        with:
+          name: feed-${{ matrix.arch }}
+          path: out/latest-mac.yml
+          if-no-files-found: error
+          overwrite: true
+
+  publish-mac-feeds:
+    needs: [build, mac]
+    if: needs.build.outputs.latest == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: t3kube
+      - uses: actions/download-artifact@v8
+        with:
+          name: feed-x64
+          path: mac
+      - uses: actions/download-artifact@v8
+        with:
+          name: feed-arm64
+          path: mac/arm64
+
+      - name: Offer both apps to installed Macs
         env:
           NAME: ${{ needs.build.outputs.name }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --quiet --rebase
-          mkdir -p mac
-          cp out/latest-mac.yml mac/latest-mac.yml
-          git add mac/latest-mac.yml
-          git commit --quiet -m "offer $NAME to the Mac app"
+          git add mac/latest-mac.yml mac/arm64/latest-mac.yml
+          git commit --quiet -m "offer $NAME to Intel and Apple Silicon Macs"
           git push --quiet
