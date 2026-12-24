@@ -121,6 +121,26 @@ index 3d5f3037..d4582d04 100644
    AntigravityDriver,
    KiroDriver,
    PiDriver,
+diff --git a/apps/web/src/components/chat/ThreadActivityBanners.tsx b/apps/web/src/components/chat/ThreadActivityBanners.tsx
+index ff2c29ec..f6e21683 100644
+--- a/apps/web/src/components/chat/ThreadActivityBanners.tsx
++++ b/apps/web/src/components/chat/ThreadActivityBanners.tsx
+@@ -129,6 +129,7 @@ export function goalNowItem(
+     /** The driver of the thread's provider; it decides which controls the server accepts. */
+     readonly driver: ProviderDriverKind | null;
+     readonly isWorking: boolean;
++    readonly hasBackgroundWork: boolean;
+     readonly onSendCommand: (text: string, failureMessage: string) => Promise<void>;
+   },
+   resolve: MessageResolver = mSource,
+@@ -139,6 +140,7 @@ export function goalNowItem(
+     goal: input.goal,
+     driver: input.driver,
+     busy: isWorking,
++    hasBackgroundWork: input.hasBackgroundWork,
+   });
+   return {
+     id: `goal:${input.threadId}`,
 diff --git a/apps/web/src/components/chat/ThreadRelationshipsControl.tsx b/apps/web/src/components/chat/ThreadRelationshipsControl.tsx
 index e19563e8..befe5668 100644
 --- a/apps/web/src/components/chat/ThreadRelationshipsControl.tsx
@@ -180,6 +200,18 @@ index 985b5694..dcfe6fc1 100644
            </Button>
          </div>
        ) : null}
+diff --git a/apps/web/src/components/chat/useThreadLifecycle.tsx b/apps/web/src/components/chat/useThreadLifecycle.tsx
+index b354366c..ee8b44ac 100644
+--- a/apps/web/src/components/chat/useThreadLifecycle.tsx
++++ b/apps/web/src/components/chat/useThreadLifecycle.tsx
+@@ -632,6 +632,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
+             goal: activeGoal,
+             driver: threadDriver,
+             isWorking,
++            hasBackgroundWork: activeBackgroundTasks.length > 0,
+             onSendCommand: sendStandaloneCommandStable,
+           },
+           messages,
 diff --git a/apps/web/src/components/settings/ProviderModelsSection.tsx b/apps/web/src/components/settings/ProviderModelsSection.tsx
 index de899a68..9ca301d1 100644
 --- a/apps/web/src/components/settings/ProviderModelsSection.tsx
@@ -289,6 +321,73 @@ index 2210c7ee..877e6e8f 100644
    {
      driverKind: ProviderDriverKind.make("antigravity"),
      label: "Antigravity",
+diff --git a/packages/client-runtime/src/state/threadExecution.test.ts b/packages/client-runtime/src/state/threadExecution.test.ts
+index 70fb0b39..d1535066 100644
+--- a/packages/client-runtime/src/state/threadExecution.test.ts
++++ b/packages/client-runtime/src/state/threadExecution.test.ts
+@@ -27,6 +27,7 @@ import {
+   formatSelectedEffort,
+   isBackgroundWorkStopPending,
+   presentRunStop,
++  providerGoalControls,
+   threadRuntimeHasInterruptibleRun,
+   deriveThreadPendingBackgroundTasks,
+ } from "./threadExecution.ts";
+@@ -358,6 +359,20 @@ describe("thread execution presentation", () => {
+     ).toBe(expected);
+   });
+ 
++  it.each([
++    { name: "OmO, cut off", driver: "omo", hasBackgroundWork: false, expected: true },
++    { name: "OmO, with background work", driver: "omo", hasBackgroundWork: true, expected: false },
++    { name: "Codex, which resumes it", driver: "codex", hasBackgroundWork: false, expected: false },
++  ])("decides whether an idle active goal can resume for $name", (goalCase) => {
++    const controls = providerGoalControls({
++      goal: { objective: "Ship it", status: "active" },
++      driver: ProviderDriverKind.make(goalCase.driver),
++      busy: false,
++      hasBackgroundWork: goalCase.hasBackgroundWork,
++    });
++    expect(controls.canResume).toBe(goalCase.expected);
++  });
++
+   it("does not expose a queued-only run as interruptible", () => {
+     const queuedRun = run("run-queued", 1, "queued");
+     const projection = { ...v2Projection, runs: [queuedRun], updatedAt: now };
+diff --git a/packages/client-runtime/src/state/threadExecution.ts b/packages/client-runtime/src/state/threadExecution.ts
+index 52cd1189..a5c32253 100644
+--- a/packages/client-runtime/src/state/threadExecution.ts
++++ b/packages/client-runtime/src/state/threadExecution.ts
+@@ -1067,22 +1067,28 @@ export interface ProviderGoalPresentation {
+ /**
+  * The goal controls to offer. The server rejects every Antigravity goal control and Claude
+  * resume. Resume would stop unrelated work, so it waits for the thread to go idle.
++ *
++ * OmO goes on with an active goal by itself for as long as it runs. An idle thread without
++ * background work therefore lost it to a crash or a restart, and nothing else resumes that goal.
+  */
+ export function providerGoalControls(input: {
+   readonly goal: OrchestrationV2ProviderGoal;
+   /** The thread's provider driver; unset until its provider is known. */
+   readonly driver: ProviderDriverKind | null | undefined;
+   readonly busy: boolean;
++  /** Unset in a client that does not look. */
++  readonly hasBackgroundWork?: boolean;
+ }) {
+   const { driver, goal } = input;
+   const canClear = driver !== "antigravity";
++  const isCutOff = driver === "omo" && input.hasBackgroundWork === false;
+   return {
+     canClear,
+     canResume:
+       canClear &&
+       driver !== "claudeAgent" &&
+       !input.busy &&
+-      goal.status !== "active" &&
++      (goal.status !== "active" || isCutOff) &&
+       goal.status !== "complete",
+   };
+ }
 diff --git a/packages/client-runtime/src/state/threadSubagents.test.ts b/packages/client-runtime/src/state/threadSubagents.test.ts
 index 0f76de65..2da73d9a 100644
 --- a/packages/client-runtime/src/state/threadSubagents.test.ts
@@ -1002,10 +1101,10 @@ index 00000000..54a98fe8
 +});
 diff --git a/packages/provider-omo/src/server/background.ts b/packages/provider-omo/src/server/background.ts
 new file mode 100644
-index 00000000..6d194e24
+index 00000000..5fd18bf6
 --- /dev/null
 +++ b/packages/provider-omo/src/server/background.ts
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,193 @@
 +import type {
 +  OrchestrationV2Notification,
 +  OrchestrationV2PendingBackgroundTask,
@@ -1035,6 +1134,9 @@ index 00000000..6d194e24
 +  "terminal-background-sessions": "command",
 +  "terminal-monitors": "monitor",
 +};
++
++/** A question the user has not answered. OmO goes on waiting for it after the turn. */
++const QUESTION_SOURCE = "ask-user";
 +
 +/** T3 lists subagents and workflows from their own events, with their threads. */
 +const SUBAGENT_SOURCES = new Set(["senpi-task", "omo-dag"]);
@@ -1082,7 +1184,9 @@ index 00000000..6d194e24
 +          ...(description ? { description } : {}),
 +          ...(call === undefined ? {} : { itemId: call.itemId }),
 +          ...(mark?.awaited === false ? {} : { awaited: true }),
-+          ...(mark?.needsUserAction === true ? { needsUserAction: true } : {}),
++          ...(mark?.needsUserAction === true || source === QUESTION_SOURCE
++            ? { needsUserAction: true }
++            : {}),
 +        };
 +      });
 +    },
@@ -6292,10 +6396,10 @@ index 00000000..bb72e4c1
 +}
 diff --git a/packages/provider-omo/src/server/openRequests.ts b/packages/provider-omo/src/server/openRequests.ts
 new file mode 100644
-index 00000000..bebea0ef
+index 00000000..8962d0f4
 --- /dev/null
 +++ b/packages/provider-omo/src/server/openRequests.ts
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,269 @@
 +// The questions and approvals OmO is waiting on, shown in T3 until someone answers them.
 +import type {
 +  OrchestrationV2ExecutionNode,
@@ -6340,14 +6444,16 @@ index 00000000..bebea0ef
 +  readonly turnItem: OrchestrationV2TurnItem;
 +}
 +
-+const subagentOf = (ask: OmoAsk) => (ask.type === "approval" ? ask.subagentTaskId : undefined);
++/** OmO goes on waiting for these when the turn is over: its own questions and what a subagent asks. */
++const outlivesTurn = ({ request, ask }: OpenRequest) =>
++  request.method === "question" || (ask.type === "approval" && ask.subagent !== undefined);
 +
 +export function makeOmoOpenRequests(options: {
 +  readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
 +  readonly emit: (event: ProviderAdapter.ProviderAdapterEvent) => Effect.Effect<void>;
 +  readonly send: (record: OmoRecord) => Effect.Effect<void, OmoExitedError>;
 +  readonly providerSessionId: ProviderSessionId;
-+  readonly subagentLabel: (taskId: string) => string | undefined;
++  readonly subagentLabel: (subagent: string) => string | undefined;
 +  readonly allowsEverything: () => boolean;
 +}) {
 +  const { idAllocator, emit, providerSessionId } = options;
@@ -6390,8 +6496,8 @@ index 00000000..bebea0ef
 +  });
 +
 +  const reasonOf = (ask: Extract<OmoAsk, { type: "approval" }>) => {
-+    if (ask.subagentTaskId === undefined) return ask.reason;
-+    const label = options.subagentLabel(ask.subagentTaskId);
++    if (ask.subagent === undefined) return ask.reason;
++    const label = options.subagentLabel(ask.subagent);
 +    const asker =
 +      label === undefined ? "Asked by a subagent." : `Asked by the subagent "${label}".`;
 +    return ask.reason === undefined ? asker : `${asker} ${ask.reason}`;
@@ -6519,7 +6625,7 @@ index 00000000..bebea0ef
 +    if (!isRefused || ask.type !== "approval") return true;
 +    // OmO refuses whatever else the same agent asked for along with it.
 +    for (const other of requests.values()) {
-+      if (other.ask.type === "approval" && other.ask.subagentTaskId === ask.subagentTaskId) {
++      if (other.ask.type === "approval" && other.ask.subagent === ask.subagent) {
 +        yield* settle(other, "cancelled");
 +      }
 +    }
@@ -6535,16 +6641,27 @@ index 00000000..bebea0ef
 +      const open = [...requests.values()].find(({ request }) => request.id === nativeRequestId);
 +      if (open !== undefined) yield* settle(open, isAnswered ? "resolved" : "expired");
 +    }),
-+    /** Ends what the turn's own agent asked. Returns the requests of subagents, which stay open. */
++    /** Ends what OmO asked for the turn alone. Returns the requests that stay open. */
 +    endTurn: Effect.fnUntraced(function* (providerTurnId: ProviderTurnId) {
 +      const retained: Array<RuntimeRequestId> = [];
 +      for (const open of requests.values()) {
 +        if (open.runtimeRequest.providerTurnId !== providerTurnId) continue;
-+        if (subagentOf(open.ask) === undefined) yield* settle(open, "cancelled");
-+        else retained.push(open.runtimeRequest.id);
++        if (outlivesTurn(open)) retained.push(open.runtimeRequest.id);
++        else yield* settle(open, "cancelled");
 +      }
 +      return retained;
 +    }),
++    /** For a Stop between turns, which leaves OmO's questions open. */
++    dismissQuestions: Effect.suspend(() =>
++      Effect.forEach(
++        [...requests.values()].filter(({ request }) => request.method === "question"),
++        (open) =>
++          answer(open.request, omoRequestAnswer(open.request, {})).pipe(
++            Effect.andThen(settle(open, "cancelled")),
++          ),
++        { discard: true },
++      ),
++    ),
 +    cancelAll: Effect.suspend(() =>
 +      Effect.forEach([...requests.values()], (open) => settle(open, "cancelled"), {
 +        discard: true,
@@ -6554,15 +6671,15 @@ index 00000000..bebea0ef
 +}
 diff --git a/packages/provider-omo/src/server/prompt.test.ts b/packages/provider-omo/src/server/prompt.test.ts
 new file mode 100644
-index 00000000..2a3d126e
+index 00000000..938f0d6a
 --- /dev/null
 +++ b/packages/provider-omo/src/server/prompt.test.ts
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,32 @@
 +import { assert, it } from "@effect/vitest";
 +import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 +import * as Effect from "effect/Effect";
 +
-+import { omoCompactRequest, omoPromptRequest, startsOmoGoal } from "./prompt.ts";
++import { omoCompactRequest, omoPromptRequest } from "./prompt.ts";
 +
 +it.effect("names the skills a user mentions the way OmO does, and nothing else", () =>
 +  Effect.gen(function* () {
@@ -6590,17 +6707,12 @@ index 00000000..2a3d126e
 +  assert.isUndefined(omoCompactRequest("/compactor"));
 +  assert.isUndefined(omoCompactRequest("Please /compact"));
 +});
-+
-+it("expects work after a goal is set or resumed, not after it is paused or cleared", () => {
-+  const commands = ["/goal ship it", "/goal resume", "/goal", "/goal pause", "/goal clear"];
-+  assert.deepEqual(commands.map(startsOmoGoal), [true, true, false, false, false]);
-+});
 diff --git a/packages/provider-omo/src/server/prompt.ts b/packages/provider-omo/src/server/prompt.ts
 new file mode 100644
-index 00000000..b36efe4e
+index 00000000..4c97e5ff
 --- /dev/null
 +++ b/packages/provider-omo/src/server/prompt.ts
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,73 @@
 +// Turns a T3 message into the request OmO takes for it.
 +import type { ChatAttachment } from "@t3tools/contracts";
 +import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
@@ -6613,7 +6725,6 @@ index 00000000..b36efe4e
 +import type { OmoRecord } from "./wire.ts";
 +
 +const COMPACT = /^\/compact(?:\s+([\s\S]+))?$/;
-+const GOAL = /^\/goal\s+([\s\S]+)$/;
 +
 +/** The request for a `/compact` message. OmO knows that command only in its own terminal. */
 +export function omoCompactRequest(text: string): OmoRecord | undefined {
@@ -6621,12 +6732,6 @@ index 00000000..b36efe4e
 +  if (match === null) return undefined;
 +  const [, customInstructions] = match;
 +  return { type: "compact", ...(customInstructions === undefined ? {} : { customInstructions }) };
-+}
-+
-+/** Whether a message makes OmO work towards a goal. OmO answers it before that work starts. */
-+export function startsOmoGoal(text: string): boolean {
-+  const argument = GOAL.exec(text.trim())?.[1];
-+  return argument !== undefined && argument !== "pause" && argument !== "clear";
 +}
 +
 +/** T3's composer writes a skill as `$name`, OmO as `$skill:name`. */
@@ -6717,7 +6822,7 @@ index 00000000..5f159f66
 +}
 diff --git a/packages/provider-omo/src/server/requests.test.ts b/packages/provider-omo/src/server/requests.test.ts
 new file mode 100644
-index 00000000..ce9e9ebc
+index 00000000..53dd0fc5
 --- /dev/null
 +++ b/packages/provider-omo/src/server/requests.test.ts
 @@ -0,0 +1,121 @@
@@ -6773,7 +6878,7 @@ index 00000000..ce9e9ebc
 +    ask.type === "approval" ? [ask] : [],
 +  );
 +  assert.deepEqual(
-+    asks.map(({ permission, subagentTaskId }) => [permission, subagentTaskId !== undefined]),
++    asks.map(({ permission, subagent }) => [permission, subagent !== undefined]),
 +    [
 +      ["task", false],
 +      ["eval", true],
@@ -6844,7 +6949,7 @@ index 00000000..ce9e9ebc
 +});
 diff --git a/packages/provider-omo/src/server/requests.ts b/packages/provider-omo/src/server/requests.ts
 new file mode 100644
-index 00000000..ef15220e
+index 00000000..425e26f3
 --- /dev/null
 +++ b/packages/provider-omo/src/server/requests.ts
 @@ -0,0 +1,239 @@
@@ -6874,8 +6979,8 @@ index 00000000..ef15220e
 +export type OmoAsk =
 +  | {
 +      readonly type: "approval";
-+      /** The subagent that asks, or undefined for the agent itself. */
-+      readonly subagentTaskId: string | undefined;
++      /** The name or task id of the subagent that asks, or undefined for the agent itself. */
++      readonly subagent: string | undefined;
 +      readonly permission: string;
 +      readonly requestKind: ProviderRequestKind;
 +      readonly prompt: string;
@@ -6898,7 +7003,7 @@ index 00000000..ef15220e
 +
 +/** A subagent's request reaches the parent as text only. */
 +const PERMISSION_TITLE =
-+  /^(?:(st_[0-9a-f]+): )?Permission required: ([^\n]+)\n\n([\s\S]*?)(?:\n\nPatterns:\n[\s\S]*)?$/;
++  /^(?:([^\n]+): )?Permission required: ([^\n]+)\n\n([\s\S]*?)(?:\n\nPatterns:\n[\s\S]*)?$/;
 +const TARGET_LABEL = /^(?:Command: \$ |[A-Z][a-z]+: )/;
 +
 +type ToolCall = { readonly name: string; readonly args: OmoRecord };
@@ -6977,12 +7082,12 @@ index 00000000..ef15220e
 +    return { type: "questions", questions: request.questions.map(questionOf) };
 +  }
 +  if (request.method === "select") {
-+    const [, subagentTaskId, permission, body = ""] = PERMISSION_TITLE.exec(request.title) ?? [];
++    const [, subagent, permission, body = ""] = PERMISSION_TITLE.exec(request.title) ?? [];
 +    if (permission !== undefined) {
 +      const call = request.toolCallId === undefined ? undefined : toolCall(request.toolCallId);
 +      return {
 +        type: "approval",
-+        subagentTaskId,
++        subagent,
 +        permission,
 +        requestKind: REQUEST_KINDS[permission] ?? "command",
 +        prompt: approvalPrompt(permission, request.permission, body, call),
@@ -7454,10 +7559,10 @@ index 00000000..f1a26528
 +});
 diff --git a/packages/provider-omo/src/server/runtime.test.ts b/packages/provider-omo/src/server/runtime.test.ts
 new file mode 100644
-index 00000000..66481961
+index 00000000..0d315ca3
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.test.ts
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,729 @@
 +import { assert, it } from "@effect/vitest";
 +import type { OrchestrationV2ProviderThread } from "@t3tools/contracts";
 +import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -7857,6 +7962,114 @@ index 00000000..66481961
 +  ),
 +);
 +
++it.effect("gets OmO going again when the user resumes a goal it holds", () =>
++  run(
++    Effect.gen(function* () {
++      const fileSystem = yield* FileSystem.FileSystem;
++      const goalFile = yield* fileSystem.makeTempFileScoped();
++      const setGoal = (status: string) =>
++        fileSystem
++          .writeFileString(goalFile, `{"goal":{"objective":"Ship it","status":"${status}"}}`)
++          .pipe(Effect.orDie);
++      yield* setGoal("paused");
++      const { adapter } = yield* makeFakeOmoAdapter({
++        extension_request: omoReply({ data: { agentDir: "/fake/omo", goalFile } }),
++        // After a Stop the command alone leaves the goal paused.
++        prompt: omoReply({ data: { disposition: "handled" } }),
++        resume_session: () =>
++          setGoal("active").pipe(Effect.as({ data: { resumed: true }, next: omoRun("Shipped.") })),
++      });
++      const harness = yield* open(adapter);
++      const thread = yield* harness.ensureThread();
++
++      const { turn } = yield* thread.turn("/goal resume");
++
++      assert.equal(harness.assistantText(turn), "Shipped.");
++      assert.equal(thread.currentProviderThread().goal?.status, "active");
++    }),
++  ),
++);
++
++/** What OmO sends for a question whose answer the agent does not wait for. */
++const openQuestion = [
++  {
++    type: "extension_ui_request",
++    method: "question",
++    id: "ask",
++    toolCallId: "call-ask",
++    questions: [
++      {
++        id: "q1",
++        header: "Color",
++        question: "Which color?",
++        options: [{ label: "RED" }, { label: "BLUE" }],
++      },
++    ],
++  },
++  {
++    type: "session_lifecycle",
++    lifecycle: {
++      state: "waiting_human",
++      seq: 1,
++      waitingOn: {
++        children: 0,
++        background: [
++          { source: "ask-user", activeCount: 1, items: [{ id: "call-ask", label: "Color" }] },
++        ],
++      },
++    },
++  },
++];
++
++const askAndEndTurn = Effect.fnUntraced(function* () {
++  const [agentStart, ...rest] = omoRun("Tell me when you know.");
++  const answered = yield* Deferred.make<OmoRecord>();
++  const { adapter } = yield* makeFakeOmoAdapter({
++    extension_ui_response: (response) => Deferred.succeed(answered, response).pipe(Effect.as({})),
++    prompt: omoReply({ data: started, next: [agentStart ?? {}, ...openQuestion, ...rest] }),
++  });
++  const harness = yield* open(adapter);
++  const thread = yield* harness.ensureThread();
++  return { answered, harness, thread, ...(yield* thread.turn("Ask me for a color.")) };
++});
++
++it.effect("keeps a question open after the turn that asked it", () =>
++  run(
++    Effect.gen(function* () {
++      const { answered, harness, thread, turn, terminal } = yield* askAndEndTurn();
++
++      const [question] = harness.requests();
++      assert.equal(question?.status, "pending");
++      assert.deepEqual(terminal.retainedRuntimeRequestIds?.map(String), [String(question?.id)]);
++      const waits = thread.currentProviderThread().pendingBackgroundTasks ?? [];
++      assert.deepEqual(
++        waits.map(({ taskId, needsUserAction }) => [taskId, needsUserAction]),
++        [["call-ask", true]],
++      );
++
++      if (question !== undefined) {
++        yield* turn.respond({ requestId: question.id, answers: { q1: "BLUE" } });
++      }
++      const { uiRequestId, answers } = yield* Deferred.await(answered);
++      assert.deepEqual([uiRequestId, answers], ["ask", { q1: { selected: ["BLUE"] } }]);
++    }),
++  ),
++);
++
++it.effect("drops an open question when the user stops the waiting thread", () =>
++  run(
++    Effect.gen(function* () {
++      const { answered, harness, turn } = yield* askAndEndTurn();
++
++      yield* turn.interrupt({ requestRuntimeRestart: true });
++
++      const { uiRequestId, cancelled } = yield* Deferred.await(answered);
++      assert.deepEqual([uiRequestId, cancelled], ["ask", true]);
++      assert.equal(harness.requests()[0]?.status, "cancelled");
++    }),
++  ),
++);
++
 +it.effect("marks an answer as final when OmO makes the agent go on after it", () =>
 +  run(
 +    Effect.gen(function* () {
@@ -8021,19 +8234,20 @@ index 00000000..66481961
 +          next: [
 +            { type: "agent_start" },
 +            permissionDialog("ask", "Permission required: external_directory"),
++            permissionDialog("child", "ui-fleets: Permission required: external_directory"),
 +          ],
 +        }),
-+        extension_ui_response: ({ value }) =>
++        extension_ui_response: ({ uiRequestId, value }) =>
 +          Effect.sync(() => {
 +            answers.push(value);
-+            return { next: omoRun("Deployed.").slice(1) };
++            return uiRequestId === "ask" ? { next: omoRun("Deployed.").slice(1) } : {};
 +          }),
 +      });
 +      const harness = yield* open(adapter, { runtimeMode: "full-access" });
 +      const thread = yield* harness.ensureThread();
 +
 +      yield* thread.turn("Deploy it.");
-+      assert.deepEqual(answers, ["Allow once"]);
++      assert.deepEqual(answers, ["Allow once", "Allow once"]);
 +      assert.isEmpty(harness.requests());
 +
 +      const turn = yield* thread.startTurn("Deploy it again.", {
@@ -8042,7 +8256,7 @@ index 00000000..66481961
 +      const request = yield* turn.awaitRequest();
 +      yield* turn.respond({ requestId: request.id, decision: "decline" });
 +      yield* turn.awaitTerminal();
-+      assert.deepEqual(answers, ["Allow once", "Deny"]);
++      assert.deepEqual(answers, ["Allow once", "Allow once", "Deny"]);
 +    }),
 +  ),
 +);
@@ -8080,13 +8294,14 @@ index 00000000..66481961
 +);
 diff --git a/packages/provider-omo/src/server/runtime.ts b/packages/provider-omo/src/server/runtime.ts
 new file mode 100644
-index 00000000..f3511e4f
+index 00000000..e9f9242f
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.ts
-@@ -0,0 +1,1216 @@
+@@ -0,0 +1,1240 @@
 +// One OmO session: gives OmO's events to the T3 turn they belong to and keeps what outlives a turn.
 +import {
 +  isOrchestrationV2WorkActive,
++  parseGoalCommand,
 +  type MessageId,
 +  type OrchestrationV2Notification,
 +  type OrchestrationV2PendingBackgroundTask,
@@ -8129,7 +8344,7 @@ index 00000000..f3511e4f
 +import { resolveOmoLaunchArgs } from "./launch.ts";
 +import { OMO_DEFAULT_MODEL } from "./modelCapabilities.ts";
 +import { makeOmoOpenRequests } from "./openRequests.ts";
-+import { omoCompactRequest, omoPromptRequest, startsOmoGoal } from "./prompt.ts";
++import { omoCompactRequest, omoPromptRequest } from "./prompt.ts";
 +import { describeOmoRequest } from "./requests.ts";
 +import { OmoExitedError, OmoRpcError } from "./rpc.ts";
 +import { OMO_REQUEST_TIMEOUT, omoModelSlug, openOmoSession } from "./session.ts";
@@ -8183,7 +8398,9 @@ index 00000000..f3511e4f
 +>;
 +
 +type Command =
-+  | { readonly type: "prompt"; readonly startsGoal: boolean }
++  /** `goal` for one that makes OmO work towards a goal. OmO answers it before that work starts. */
++  | { readonly type: "prompt"; readonly goal: "set" | "resume" | undefined }
++  | { readonly type: "resume" }
 +  | { readonly type: "steer"; readonly clientMessageId: string }
 +  | { readonly type: "compact" }
 +  | { readonly type: "interrupt" };
@@ -8224,7 +8441,7 @@ index 00000000..f3511e4f
 +
 +const isFromSubagent = (request: OmoUiRequest) => {
 +  const ask = describeOmoRequest(request, () => undefined);
-+  return ask.type === "approval" && ask.subagentTaskId !== undefined;
++  return ask.type === "approval" && ask.subagent !== undefined;
 +};
 +
 +export const openOmoRuntime = Effect.fn("openOmoRuntime")(function* (
@@ -8338,7 +8555,8 @@ index 00000000..f3511e4f
 +    emit,
 +    send: connection.send,
 +    providerSessionId,
-+    subagentLabel: (taskId) => childThreads.describe(taskId)?.label,
++    subagentLabel: (subagent) =>
++      childThreads.describe(subagent)?.label ?? (subagent.startsWith("st_") ? undefined : subagent),
 +    allowsEverything: () => turnSettings.runtimeMode() === "full-access",
 +  });
 +
@@ -8551,6 +8769,14 @@ index 00000000..f3511e4f
 +      Effect.forkIn(scope),
 +    );
 +
++  /** Whether OmO is about to work on its goal. It tells that only once it has started. */
++  const expectGoalRun = Effect.fnUntraced(function* (active: ActiveTurn) {
++    yield* refreshGoal();
++    if (goal?.status !== "active") return false;
++    yield* giveUpOnGoalRun(active);
++    return true;
++  });
++
 +  const handleAnswer = Effect.fnUntraced(function* (
 +    active: ActiveTurn,
 +    answer: Extract<OmoEvent, { type: "response" }>,
@@ -8569,11 +8795,16 @@ index 00000000..f3511e4f
 +            shown: makeProviderFailure({ message: refusal, class: "provider_error" }),
 +            isRateLimited: false,
 +          };
-+        } else if (answer.disposition === "handled" && command.startsGoal) {
-+          yield* refreshGoal();
-+          startsRun = goal?.status === "active";
-+          if (startsRun) yield* giveUpOnGoalRun(active);
++        } else if (answer.disposition === "handled" && command.goal === "resume") {
++          // After a Stop or a crash OmO holds the whole session, and the command does not end that.
++          yield* sendCommand(active, { type: "resume_session" }, { type: "resume" });
++        } else if (answer.disposition === "handled" && command.goal === "set") {
++          startsRun = yield* expectGoalRun(active);
 +        }
++        break;
++      case "resume":
++        if (refusal !== undefined) yield* view.showNotice(refusal, "warning");
++        startsRun = yield* expectGoalRun(active);
 +        break;
 +      case "steer": {
 +        const messageId = active.steers.get(command.clientMessageId);
@@ -8714,7 +8945,7 @@ index 00000000..f3511e4f
 +      case "notice": {
 +        yield* refreshGoal();
 +        const setsGoal = [...active.commands.values()].some(
-+          (command) => command.type === "prompt" && command.startsGoal,
++          (command) => command.type === "prompt" && command.goal !== undefined,
 +        );
 +        // T3 shows a goal it can see in its own way.
 +        if (setsGoal && goal?.status === "active" && event.level === "info") return;
@@ -9042,7 +9273,11 @@ index 00000000..f3511e4f
 +      skills,
 +      clientMessageId: attemptId.slice(-MAX_CLIENT_MESSAGE_ID_CHARS),
 +    });
-+    const command = { type: "prompt", startsGoal: startsOmoGoal(message.text) } satisfies Command;
++    const goalCommand = parseGoalCommand({ text: message.text })?.type;
++    const command = {
++      type: "prompt",
++      goal: goalCommand === "set" || goalCommand === "resume" ? goalCommand : undefined,
++    } satisfies Command;
 +    return { record, command };
 +  });
 +
@@ -9164,7 +9399,10 @@ index 00000000..f3511e4f
 +      if (hasExited) return;
 +      isStoppingIdle = true;
 +      yield* permit.withPermit(
-+        Effect.suspend(() => (wake === null ? Effect.void : forgetWake(wake))),
++        Effect.gen(function* () {
++          yield* requests.dismissQuestions;
++          if (wake !== null) yield* forgetWake(wake);
++        }),
 +      );
 +      yield* cancelSubagents;
 +      yield* connection.request(stop, STOP_TIMEOUT).pipe(
