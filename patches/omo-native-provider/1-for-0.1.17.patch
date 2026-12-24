@@ -1479,10 +1479,10 @@ index 00000000..8efbf458
 +} satisfies OrchestrationV2ProviderCapabilities;
 diff --git a/packages/provider-omo/src/server/childThreads.ts b/packages/provider-omo/src/server/childThreads.ts
 new file mode 100644
-index 00000000..f2ea777c
+index 00000000..078b79ea
 --- /dev/null
 +++ b/packages/provider-omo/src/server/childThreads.ts
-@@ -0,0 +1,823 @@
+@@ -0,0 +1,852 @@
 +// Shows OmO's subagents and workflows as T3 subagents, each with a thread of its own.
 +import type {
 +  ModelSelection,
@@ -1513,6 +1513,7 @@ index 00000000..f2ea777c
 +import {
 +  isOmoDagTask,
 +  isOmoDagTaskToBe,
++  isOmoTaskPaused,
 +  omoDagOutline,
 +  omoDagStatus,
 +  omoDagWorkflow,
@@ -1598,6 +1599,10 @@ index 00000000..f2ea777c
 +  const ended = new Set<string>();
 +  /** Tasks that ran a workflow's step. The workflow names only the last one of a step tried again. */
 +  const stepTasks = new Set<string>();
++  /** By task, whether T3 has given up on OmO going on with it after it paused it. */
++  const pauses = new Map<string, { isGivenUp: boolean }>();
++  let listedTasks: ReadonlyArray<OmoTask> = [];
++  /** OmO's list, in which a paused task counts as running. */
 +  let tasks: ReadonlyArray<OmoTask> = [];
 +  let runs: ReadonlyArray<OmoDagRun> = [];
 +  let isRosterKnown = false;
@@ -2201,6 +2206,14 @@ index 00000000..f2ea777c
 +    return stepTasks.has(task.taskId) || (isNew && runs.some((run) => isOmoDagTaskToBe(task, run)));
 +  };
 +
++  const countPausedAsRunning = () => {
++    tasks = listedTasks.map((task) =>
++      pauses.get(task.taskId)?.isGivenUp === false
++        ? { ...task, status: "running", errorMessage: undefined }
++        : task,
++    );
++  };
++
 +  const isTracked = (id: string, status: string) => {
 +    if (!ended.has(id)) return true;
 +    if (!isOrchestrationV2WorkActive(omoSubagentStatus(status))) return false;
@@ -2228,12 +2241,28 @@ index 00000000..f2ea777c
 +
 +  return {
 +    sync,
-+    setTasks: (next: ReadonlyArray<OmoTask>) => {
-+      tasks = next;
-+      if (isRosterKnown) return;
-+      // OmO lists what earlier processes left behind first. Those ended with their process.
-+      isRosterKnown = true;
-+      for (const task of next) ended.add(task.taskId);
++    /** Returns, for each task OmO has paused since the last list, what gives up on it. */
++    setTasks: (next: ReadonlyArray<OmoTask>): ReadonlyArray<() => void> => {
++      listedTasks = next;
++      if (!isRosterKnown) {
++        // OmO lists what earlier processes left behind first. Those ended with their process.
++        isRosterKnown = true;
++        for (const task of next) ended.add(task.taskId);
++      }
++      const giveUps: Array<() => void> = [];
++      for (const task of next) {
++        if (!isOmoTaskPaused(task)) pauses.delete(task.taskId);
++        else if (!pauses.has(task.taskId) && !ended.has(task.taskId)) {
++          const pause = { isGivenUp: false };
++          pauses.set(task.taskId, pause);
++          giveUps.push(() => {
++            pause.isGivenUp = true;
++            countPausedAsRunning();
++          });
++        }
++      }
++      countPausedAsRunning();
++      return giveUps;
 +    },
 +    setRuns: (next: ReadonlyArray<OmoDagRun>) => {
 +      if (runs.length === 0 && subagents.size === 0) {
@@ -7559,10 +7588,10 @@ index 00000000..f1a26528
 +});
 diff --git a/packages/provider-omo/src/server/runtime.test.ts b/packages/provider-omo/src/server/runtime.test.ts
 new file mode 100644
-index 00000000..a2ec563c
+index 00000000..4783cf52
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.test.ts
-@@ -0,0 +1,847 @@
+@@ -0,0 +1,916 @@
 +import { assert, it } from "@effect/vitest";
 +import type { OrchestrationV2ProviderThread } from "@t3tools/contracts";
 +import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -7585,7 +7614,7 @@ index 00000000..a2ec563c
 +} from "./fakeOmo.testkit.ts";
 +import { OMO_DEFAULT_MODEL } from "./modelCapabilities.ts";
 +import { omoRecordingEvents } from "./recordings.testkit.ts";
-+import { decodeOmoEvent, omoField, omoString, type OmoRecord } from "./wire.ts";
++import { decodeOmoEvent, omoArray, omoField, omoString, type OmoRecord } from "./wire.ts";
 +
 +const run = <A, E>(effect: Effect.Effect<A, E, AdapterHarness.TestServices | Scope.Scope>) =>
 +  effect.pipe(Effect.scoped, Effect.provide(AdapterHarness.testLayer()));
@@ -7782,6 +7811,75 @@ index 00000000..a2ec563c
 +        yield* cancelledBy(stopTask!({ providerThread, taskId })),
 +        steps.map(({ agentId }) => agentId),
 +      );
++    }),
++  ),
++);
++
++/** Starts two subagents, after which OmO pauses the first to compact its context and ends the other. */
++const pauseSubagent = Effect.fnUntraced(function* () {
++  const [first = []] = recordedRuns("subagent-bg");
++  const list = first.findLast((record) => record["name"] === "omo.task.updated");
++  const listed = omoArray(omoField(list, "data"), "tasks");
++  const listTasks = (...changes: ReadonlyArray<OmoRecord>) => ({
++    ...list,
++    data: { tasks: listed.map((task, index) => Object.assign({}, task, changes[index])) },
++  });
++  const { adapter, emit } = yield* makeFakeOmoAdapter({
++    prompt: omoReply({ data: started, next: first }),
++  });
++  const harness = yield* open(adapter);
++  const thread = yield* harness.ensureThread();
++  yield* thread.turn("Start two subagents.");
++  const ended = { status: "completed", final_response: "Done." };
++  yield* emit(
++    listTasks({ status: "error", error_message: "Paused to compact the conversation" }, ended),
++  );
++  yield* harness.awaitEventOf(
++    "subagent.updated",
++    ({ subagent }) => subagent.status === "completed",
++  );
++  const notices = () =>
++    harness
++      .eventsOf("turn_item.updated")
++      .flatMap(({ turnItem }) => (turnItem.type === "system_notice" ? [turnItem.message] : []));
++  return { emitTasks: (task: OmoRecord) => emit(listTasks(task, ended)), harness, notices };
++});
++
++it.effect("keeps a subagent working while OmO compacts its context", () =>
++  run(
++    Effect.gen(function* () {
++      const { emitTasks, harness, notices } = yield* pauseSubagent();
++      assert.deepEqual(
++        harness.subagents().map(({ status }) => status),
++        ["running", "completed"],
++      );
++
++      yield* emitTasks({});
++      yield* emitTasks({ status: "completed", final_response: "Compacted and done." });
++      yield* harness.awaitEventOf(
++        "subagent.updated",
++        ({ subagent }) => subagent.result === "Compacted and done.",
++      );
++      assert.isEmpty(notices());
++      assert.isEmpty(
++        harness.eventsOf("subagent.updated").filter(({ subagent }) => subagent.status === "failed"),
++      );
++    }),
++  ),
++);
++
++it.effect("shows a subagent as failed when OmO does not go on with it after pausing it", () =>
++  run(
++    Effect.gen(function* () {
++      const { harness, notices } = yield* pauseSubagent();
++      assert.isEmpty(notices());
++
++      yield* TestClock.adjust("10 seconds");
++      yield* harness.awaitEventOf(
++        "subagent.updated",
++        ({ subagent }) => subagent.status === "failed",
++      );
++      assert.deepEqual(notices(), ["Paused to compact the conversation"]);
 +    }),
 +  ),
 +);
@@ -8412,10 +8510,10 @@ index 00000000..a2ec563c
 +);
 diff --git a/packages/provider-omo/src/server/runtime.ts b/packages/provider-omo/src/server/runtime.ts
 new file mode 100644
-index 00000000..d40e3c77
+index 00000000..4d4dd511
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.ts
-@@ -0,0 +1,1307 @@
+@@ -0,0 +1,1314 @@
 +// One OmO session: gives OmO's events to the T3 turn they belong to and keeps what outlives a turn.
 +import {
 +  isOrchestrationV2WorkActive,
@@ -9262,9 +9360,16 @@ index 00000000..d40e3c77
 +
 +  const handleEvent = Effect.fnUntraced(function* (event: OmoEvent) {
 +    switch (event.type) {
-+      case "tasks":
-+        childThreads.setTasks(event.tasks);
++      case "tasks": {
++        const giveUps = childThreads.setTasks(event.tasks);
++        for (const giveUp of giveUps) {
++          yield* afterDelay(
++            RUN_START_TIMEOUT,
++            Effect.sync(giveUp).pipe(Effect.andThen(syncChildren), Effect.provide(services)),
++          );
++        }
 +        return yield* syncChildren();
++      }
 +      case "dag_runs":
 +        childThreads.setRuns(event.runs);
 +        return yield* syncChildren();
@@ -10354,10 +10459,10 @@ index 00000000..b5deb983
 +});
 diff --git a/packages/provider-omo/src/server/subagents.ts b/packages/provider-omo/src/server/subagents.ts
 new file mode 100644
-index 00000000..180b6df3
+index 00000000..06cc3233
 --- /dev/null
 +++ b/packages/provider-omo/src/server/subagents.ts
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,174 @@
 +import type {
 +  OrchestrationV2Subagent,
 +  OrchestrationV2SubagentWorkflow,
@@ -10385,6 +10490,13 @@ index 00000000..180b6df3
 +};
 +
 +export const omoSubagentStatus = (status: string): SubagentStatus => STATUSES[status] ?? "running";
++
++/**
++ * Whether OmO ended the subagent's run to compact its context. It lists the subagent as failed then,
++ * until it starts the next run.
++ */
++export const isOmoTaskPaused = (task: OmoTask): boolean =>
++  task.status === "error" && task.errorMessage === "Paused to compact the conversation";
 +
 +const nonBlank = (text: string | undefined) => text?.trim() || undefined;
 +
