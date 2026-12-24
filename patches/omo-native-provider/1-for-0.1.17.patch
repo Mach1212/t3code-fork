@@ -7559,10 +7559,10 @@ index 00000000..f1a26528
 +});
 diff --git a/packages/provider-omo/src/server/runtime.test.ts b/packages/provider-omo/src/server/runtime.test.ts
 new file mode 100644
-index 00000000..0d315ca3
+index 00000000..a2ec563c
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.test.ts
-@@ -0,0 +1,729 @@
+@@ -0,0 +1,847 @@
 +import { assert, it } from "@effect/vitest";
 +import type { OrchestrationV2ProviderThread } from "@t3tools/contracts";
 +import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -8070,15 +8070,23 @@ index 00000000..0d315ca3
 +  ),
 +);
 +
-+it.effect("marks an answer as final when OmO makes the agent go on after it", () =>
++const answerRun = omoRun("Here are the screenshots.");
++const closingRun = omoRun("All ticked off.");
++
++it.effect.each([
++  {
++    name: "it left todo items open, in a second run",
++    next: [...answerRun.slice(0, -1), ...closingRun],
++  },
++  {
++    name: "background work reports back, in the same run",
++    next: [...answerRun.slice(0, -2), ...closingRun.slice(1)],
++  },
++])("marks an answer as final when the agent goes on because $name", ({ next }) =>
 +  run(
 +    Effect.gen(function* () {
 +      const { adapter } = yield* makeFakeOmoAdapter({
-+        // What OmO sends when an answer leaves todo items open: a second run before it settles.
-+        prompt: omoReply({
-+          data: started,
-+          next: [...omoRun("Here are the screenshots.").slice(0, -1), ...omoRun("All ticked off.")],
-+        }),
++        prompt: omoReply({ data: started, next }),
 +      });
 +      const harness = yield* open(adapter);
 +      const thread = yield* harness.ensureThread();
@@ -8096,6 +8104,116 @@ index 00000000..0d315ca3
 +          ["All ticked off.", "completed", undefined],
 +        ],
 +      );
++    }),
++  ),
++);
++
++const compactionStart = { type: "compaction_start", reason: "extension" };
++const compactionEnd = { type: "compaction_end", aborted: false, result: { summary: "Fixing it." } };
++
++/** A turn whose first message leads to `first`, and which is told to add tests while OmO compacts. */
++const steerDuringCompaction = Effect.fnUntraced(function* (
++  first: ReadonlyArray<OmoRecord>,
++  steer: FakeOmoHandler,
++) {
++  const { adapter, emit, requestsOf } = yield* makeFakeOmoAdapter({
++    prompt: (request, send) =>
++      request["message"] === "Add tests."
++        ? steer(request, send)
++        : Effect.succeed({ data: started, next: first }),
++  });
++  const harness = yield* open(adapter);
++  const thread = yield* harness.ensureThread();
++  const turn = yield* thread.startTurn("Fix it.");
++  yield* turn.awaitStarted();
++  const compacting = harness.awaitEventOf(
++    "turn_item.updated",
++    ({ turnItem }) => turnItem.type === "compaction" && turnItem.status === "running",
++  );
++  return { compacting, emit, harness, requestsOf, turn };
++});
++
++/** What OmO sends when it ends the agent's run to compact its context first. */
++const pausedRun = [
++  { type: "agent_start" },
++  {
++    type: "message_end",
++    message: { role: "assistant", content: [], stopReason: "aborted", abortSource: "compaction" },
++  },
++  { type: "agent_end", willRetry: false, aborted: true, abortSource: "system" },
++  { type: "agent_settled" },
++  compactionStart,
++];
++
++const [runStart = {}, ...testedRun] = omoRun("Fixed and tested.");
++const takeSteer = omoReply({ data: { disposition: "queued" }, next: testedRun });
++
++it.effect("goes on with the turn, and with what the user wrote, after OmO's own compaction", () =>
++  run(
++    Effect.gen(function* () {
++      const { compacting, emit, harness, requestsOf, turn } = yield* steerDuringCompaction(
++        pausedRun,
++        takeSteer,
++      );
++      yield* compacting;
++
++      yield* turn.steer("Add tests.");
++      assert.lengthOf(requestsOf("prompt"), 1);
++      yield* emit(compactionEnd);
++      yield* emit(runStart);
++      const terminal = yield* turn.awaitTerminal();
++
++      assert.equal(terminal.status, "completed");
++      assert.deepEqual(
++        harness.turnItems(turn).map(({ type, status }) => [type, status]),
++        [
++          ["compaction", "completed"],
++          ["assistant_message", "completed"],
++        ],
++      );
++      assert.deepEqual(
++        harness.eventsOf("steer.updated").map(({ status }) => status),
++        ["pending", "pending", "completed"],
++      );
++    }),
++  ),
++);
++
++it.effect("sends a message again that OmO refused because it compacts", () =>
++  run(
++    Effect.gen(function* () {
++      let isRefused = false;
++      const { compacting, emit, harness, turn } = yield* steerDuringCompaction(
++        [runStart],
++        (request, send) => {
++          if (isRefused) return takeSteer(request, send);
++          isRefused = true;
++          return Effect.succeed({
++            error:
++              "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
++            next: [compactionStart],
++          });
++        },
++      );
++
++      yield* turn.steer("Add tests.");
++      yield* compacting;
++      yield* emit(compactionEnd);
++      yield* turn.awaitTerminal();
++
++      assert.equal(harness.assistantText(turn), "Fixed and tested.");
++      assert.equal(harness.eventsOf("steer.updated").at(-1)?.status, "completed");
++    }),
++  ),
++);
++
++it.effect("ends the turn when OmO's own compaction fails", () =>
++  run(
++    Effect.gen(function* () {
++      const { compacting, emit, turn } = yield* steerDuringCompaction(pausedRun, takeSteer);
++      yield* compacting;
++      yield* emit({ type: "compaction_end", aborted: false, errorMessage: "No summary came." });
++      assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
 +    }),
 +  ),
 +);
@@ -8294,10 +8412,10 @@ index 00000000..0d315ca3
 +);
 diff --git a/packages/provider-omo/src/server/runtime.ts b/packages/provider-omo/src/server/runtime.ts
 new file mode 100644
-index 00000000..e9f9242f
+index 00000000..d40e3c77
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.ts
-@@ -0,0 +1,1240 @@
+@@ -0,0 +1,1307 @@
 +// One OmO session: gives OmO's events to the T3 turn they belong to and keeps what outlives a turn.
 +import {
 +  isOrchestrationV2WorkActive,
@@ -8362,13 +8480,16 @@ index 00000000..e9f9242f
 +} from "./wire.ts";
 +
 +const PROMPT_ANSWER_TIMEOUT = Duration.seconds(10);
-+const GOAL_RUN_TIMEOUT = Duration.seconds(10);
++const RUN_START_TIMEOUT = Duration.seconds(10);
++const HELD_MESSAGE_RETRY = Duration.seconds(1);
 +const WAKE_GRACE = Duration.millis(2500);
 +const CLEAR_QUEUE_TIMEOUT = Duration.seconds(2);
 +const STOP_TIMEOUT = Duration.seconds(15);
 +const MAX_CLIENT_MESSAGE_ID_CHARS = 256;
 +
 +const NO_PLAN_MODE = "OmO has no Plan mode";
++/** How OmO refuses a message while it compacts its context. */
++const COMPACTING_REFUSAL = "Cannot submit a prompt while compaction is in progress";
 +
 +const isExit = Schema.is(OmoExitedError);
 +
@@ -8408,7 +8529,9 @@ index 00000000..e9f9242f
 +interface ActiveTurn {
 +  readonly view: OmoTurn;
 +  /** Requests OmO has not answered yet, by the id they were sent with. */
-+  readonly commands: Map<string, Command>;
++  readonly commands: Map<string, { readonly command: Command; readonly request: OmoRecord }>;
++  /** The commands among them whose message waits until OmO has compacted its context. */
++  readonly heldMessages: Array<string>;
 +  /** Messages sent into the turn that the agent has not read yet, by the id OmO has for them. */
 +  readonly steers: Map<string, MessageId>;
 +  /** Done once OmO has taken or refused the message that started the turn. */
@@ -8416,6 +8539,8 @@ index 00000000..e9f9242f
 +  readonly ended: Deferred.Deferred<void>;
 +  isStopping: boolean;
 +  isAborted: boolean;
++  /** OmO ended the run to compact its context and starts another one afterwards. */
++  isPaused: boolean;
 +  failure:
 +    | { readonly shown: OrchestrationV2ProviderFailure; readonly isRateLimited: boolean }
 +    | undefined;
@@ -8534,6 +8659,7 @@ index 00000000..e9f9242f
 +  /** Whether a T3 run still takes this thread's updates; others must reach T3 by themselves. */
 +  let isRunListening = false;
 +  let nextCommandId = 0;
++  let isCompacting = false;
 +  let skills: ReadonlySet<string> = new Set();
 +  const contextWindows = new Map<string, number>();
 +  const heldNotices: Array<Extract<OmoEvent, { type: "notice" }>> = [];
@@ -8745,35 +8871,70 @@ index 00000000..e9f9242f
 +      : finishTurn(turn),
 +  );
 +
++  const holdMessage = Effect.fnUntraced(function* (
++    active: ActiveTurn,
++    id: string,
++    command: Extract<Command, { type: "prompt" | "steer" }>,
++  ) {
++    active.heldMessages.push(id);
++    const messageId =
++      command.type === "steer" ? active.steers.get(command.clientMessageId) : undefined;
++    if (messageId !== undefined) yield* emitSteer(active, messageId, "pending");
++  });
++
 +  const sendCommand = Effect.fnUntraced(function* (
 +    active: ActiveTurn,
 +    record: OmoRecord,
 +    command: Command,
 +  ) {
 +    const id = `t3-command-${nextCommandId++}`;
-+    active.commands.set(id, command);
++    const request = { ...record, id };
++    active.commands.set(id, { command, request });
 +    active.view.progress.commandSent(id);
-+    yield* connection.send({ ...record, id });
++    if (
++      (isCompacting || active.isPaused) &&
++      (command.type === "prompt" || command.type === "steer")
++    ) {
++      return yield* holdMessage(active, id, command);
++    }
++    yield* connection.send(request);
 +  });
 +
-+  const giveUpOnGoalRun = (active: ActiveTurn) =>
-+    Effect.sleep(GOAL_RUN_TIMEOUT).pipe(
-+      Effect.andThen(
-+        permit.withPermit(
-+          Effect.suspend(() => {
-+            active.view.progress.stopAwaitingRun();
-+            return finishIfOver;
-+          }),
-+        ),
-+      ),
-+      Effect.forkIn(scope),
++  const sendHeldMessages = Effect.fnUntraced(function* (active: ActiveTurn) {
++    if (turn !== active || active.isStopping || active.isPaused || isCompacting) return;
++    for (const id of active.heldMessages.splice(0)) {
++      const held = active.commands.get(id);
++      if (held === undefined) continue;
++      active.view.progress.commandSent(id);
++      yield* connection.send(held.request);
++    }
++  });
++
++  const afterDelay = (delay: Duration.Duration, effect: Effect.Effect<void, OmoExitedError>) =>
++    Effect.sleep(delay).pipe(Effect.andThen(permit.withPermit(effect)), Effect.forkIn(scope));
++
++  /** Lets the turn end without the run it waits for when OmO does not start one. */
++  const giveUpOnRun = (active: ActiveTurn) => {
++    const { progress } = active.view;
++    const runsBefore = progress.runsStarted();
++    return afterDelay(
++      RUN_START_TIMEOUT,
++      Effect.gen(function* () {
++        if (progress.runsStarted() === runsBefore) {
++          active.isPaused = false;
++          progress.stopAwaitingRun();
++          yield* sendHeldMessages(active);
++        }
++        yield* finishIfOver;
++      }),
 +    );
++  };
 +
 +  /** Whether OmO is about to work on its goal. It tells that only once it has started. */
 +  const expectGoalRun = Effect.fnUntraced(function* (active: ActiveTurn) {
 +    yield* refreshGoal();
 +    if (goal?.status !== "active") return false;
-+    yield* giveUpOnGoalRun(active);
++    yield* giveUpOnRun(active);
 +    return true;
 +  });
 +
@@ -8781,11 +8942,19 @@ index 00000000..e9f9242f
 +    active: ActiveTurn,
 +    answer: Extract<OmoEvent, { type: "response" }>,
 +  ) {
-+    const command = active.commands.get(answer.id);
++    const command = active.commands.get(answer.id)?.command;
 +    if (command === undefined) return;
-+    active.commands.delete(answer.id);
 +    const { view } = active;
 +    const refusal = answer.success ? undefined : (answer.error ?? "OmO refused without a reason.");
++    if (
++      refusal?.startsWith(COMPACTING_REFUSAL) === true &&
++      (command.type === "prompt" || command.type === "steer")
++    ) {
++      yield* holdMessage(active, answer.id, command);
++      // OmO can refuse a message just before it tells of the compaction, or just after its end.
++      return yield* afterDelay(HELD_MESSAGE_RETRY, sendHeldMessages(active));
++    }
++    active.commands.delete(answer.id);
 +    let startsRun = answer.success && answer.disposition === "started";
 +    switch (command.type) {
 +      case "prompt":
@@ -8881,13 +9050,11 @@ index 00000000..e9f9242f
 +    const { view } = active;
 +    switch (event.type) {
 +      case "run_started":
-+        // OmO makes the agent go on after its answer, e.g. when it left todo items open.
-+        yield* view.keepClosingReply;
++        active.isPaused = false;
 +        view.progress.runStarted();
-+        return;
++        return yield* sendHeldMessages(active);
 +      case "run_ended":
 +        if (event.willRetry) return;
-+        if (!event.aborted && event.failure === undefined) view.endRun();
 +        active.isAborted = event.aborted;
 +        active.failure =
 +          event.failure === undefined
@@ -8901,7 +9068,11 @@ index 00000000..e9f9242f
 +        view.progress.runSettled();
 +        return yield* refreshGoal();
 +      case "message_started":
-+        if (event.message.role === "assistant") view.startMessage();
++        if (event.message.role !== "assistant") return;
++        // OmO makes the agent go on after its answer, e.g. when it left todo items open or when
++        // background work reports back.
++        yield* view.keepClosingReply;
++        view.startMessage();
 +        return;
 +      case "message_part":
 +        // OmO reports a retry as over only after the message it led to.
@@ -8910,6 +9081,11 @@ index 00000000..e9f9242f
 +      case "message_ended":
 +        if (event.message.role !== "assistant") return;
 +        yield* view.completeStream;
++        if (event.message.stopReason === "stop") view.noteClosingReply();
++        if (event.message.abortSource === "compaction") {
++          active.isPaused = true;
++          view.progress.awaitRun();
++        }
 +        return yield* view.countMessage(event.message, (model) =>
 +          contextWindowOf(model ?? view.input.modelSelection.model),
 +        );
@@ -8921,11 +9097,16 @@ index 00000000..e9f9242f
 +        return yield* view.showCompaction("running");
 +      case "compaction_ended": {
 +        const isFailed = event.errorMessage !== undefined;
-+        if (!event.aborted && !isFailed) view.noteCompaction(event);
-+        return yield* view.showCompaction(
-+          event.aborted ? "cancelled" : isFailed ? "failed" : "completed",
-+          event,
-+        );
++        const status = event.aborted ? "cancelled" : isFailed ? "failed" : "completed";
++        if (status === "completed") view.noteCompaction(event);
++        yield* view.showCompaction(status, event);
++        if (active.isPaused) {
++          // OmO goes on only when the compaction it paused for has worked.
++          if (status === "completed") return yield* giveUpOnRun(active);
++          active.isPaused = false;
++          view.progress.stopAwaitingRun();
++        }
++        return yield* sendHeldMessages(active);
 +      }
 +      case "retry_started":
 +        return yield* view.startRetry(event);
@@ -8945,7 +9126,7 @@ index 00000000..e9f9242f
 +      case "notice": {
 +        yield* refreshGoal();
 +        const setsGoal = [...active.commands.values()].some(
-+          (command) => command.type === "prompt" && command.goal !== undefined,
++          ({ command }) => command.type === "prompt" && command.goal !== undefined,
 +        );
 +        // T3 shows a goal it can see in its own way.
 +        if (setsGoal && goal?.status === "active" && event.level === "info") return;
@@ -9017,6 +9198,8 @@ index 00000000..e9f9242f
 +    // Noted as it happens, since a held event is shown later.
 +    if (event.type === "run_started") background.runStarted();
 +    if (event.type === "run_settled") background.runSettled();
++    if (event.type === "compaction_started") isCompacting = true;
++    if (event.type === "compaction_ended") isCompacting = false;
 +    if (turn !== null) return yield* showRunEvent(turn, event);
 +    // What an earlier turn or a subagent left open does not belong to the run being held.
 +    if (event.type === "tool_ended" && calls.has(event.toolCallId)) return yield* endTool(event);
@@ -9303,11 +9486,13 @@ index 00000000..e9f9242f
 +        scope,
 +      }),
 +      commands: new Map(),
++      heldMessages: [],
 +      steers: new Map(),
 +      accepted: yield* Deferred.make<void>(),
 +      ended: yield* Deferred.make<void>(),
 +      isStopping: false,
 +      isAborted: false,
++      isPaused: false,
 +      failure: undefined,
 +    };
 +    const { view } = active;
@@ -10945,10 +11130,10 @@ index 00000000..6f883792
 +}
 diff --git a/packages/provider-omo/src/server/transcript.test.ts b/packages/provider-omo/src/server/transcript.test.ts
 new file mode 100644
-index 00000000..fa2173b3
+index 00000000..d317c983
 --- /dev/null
 +++ b/packages/provider-omo/src/server/transcript.test.ts
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,108 @@
 +import * as NodeServices from "@effect/platform-node/NodeServices";
 +import { assert, it } from "@effect/vitest";
 +import * as Effect from "effect/Effect";
@@ -10981,7 +11166,13 @@ index 00000000..fa2173b3
 +  );
 +  yield* fileSystem.makeDirectory(path.join(directory, "projects/another"), { recursive: true });
 +  yield* fileSystem.makeDirectory(sessions, { recursive: true });
-+  return { directory, file: path.join(sessions, `2026-12-21T23-11-28-270Z_${SESSION_ID}.jsonl`) };
++  yield* fileSystem.writeFileString(
++    path.join(sessions, "2026-12-21T23-10-00-000Z_first-try.jsonl"),
++    '{"type":"session","id":"another-session"}\n',
++  );
++  // OmO names the file after another id when the subagent is a process of its own.
++  const name = "2026-12-21T23-11-28.270Z_04c98938-8492-4ef6-b605-8c3b04e2104d.jsonl";
++  return { directory, file: path.join(sessions, name) };
 +});
 +
 +it.layer(NodeServices.layer)("a subagent's transcript", (it) => {
@@ -11053,10 +11244,10 @@ index 00000000..fa2173b3
 +});
 diff --git a/packages/provider-omo/src/server/transcript.ts b/packages/provider-omo/src/server/transcript.ts
 new file mode 100644
-index 00000000..3069248b
+index 00000000..ec7caa5e
 --- /dev/null
 +++ b/packages/provider-omo/src/server/transcript.ts
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,263 @@
 +// OmO reports a subagent's messages and tool calls only in the subagent's own session file.
 +import * as DateTime from "effect/DateTime";
 +import * as Effect from "effect/Effect";
@@ -11112,6 +11303,8 @@ index 00000000..3069248b
 +  isFirstPromptRead: false,
 +  openCalls: new Map(),
 +});
++
++const MAX_FIRST_LINE_BYTES = 16_384;
 +
 +const decodeLine = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 +
@@ -11253,7 +11446,23 @@ index 00000000..3069248b
 +    .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 +});
 +
-+/** Finds the file of a task's session; OmO keeps each project's tasks in a folder of its own. */
++/** The session a file holds, as its first line says. */
++const sessionOf = Effect.fnUntraced(function* (file: string) {
++  const fileSystem = yield* FileSystem.FileSystem;
++  const chunks = yield* fileSystem.stream(file, { bytesToRead: MAX_FIRST_LINE_BYTES }).pipe(
++    Stream.runCollect,
++    Effect.orElseSucceed((): ReadonlyArray<Uint8Array> => []),
++  );
++  const [firstLine = ""] = Buffer.concat([...chunks])
++    .toString("utf8")
++    .split("\n", 1);
++  return omoString(Option.getOrUndefined(decodeLine(firstLine)), "id");
++});
++
++/**
++ * Finds the file of a task's session; OmO keeps each project's tasks in a folder of its own. The
++ * file of a subagent that runs as a process of its own is named after another id.
++ */
 +const findTranscriptFile = Effect.fnUntraced(function* (
 +  agentDirectory: string,
 +  taskId: string,
@@ -11271,10 +11480,10 @@ index 00000000..3069248b
 +      "sessions",
 +      taskId,
 +    );
-+    const file = (yield* readDirectory(sessions)).find((name) =>
-+      name.endsWith(`_${sessionId}.jsonl`),
-+    );
-+    if (file !== undefined) return path.join(sessions, file);
++    for (const name of yield* readDirectory(sessions)) {
++      const file = path.join(sessions, name);
++      if (name.endsWith(".jsonl") && (yield* sessionOf(file)) === sessionId) return file;
++    }
 +  }
 +  return undefined;
 +});
@@ -11304,7 +11513,7 @@ index 00000000..3069248b
 +});
 diff --git a/packages/provider-omo/src/server/turn.ts b/packages/provider-omo/src/server/turn.ts
 new file mode 100644
-index 00000000..1debdccc
+index 00000000..6a3badeb
 --- /dev/null
 +++ b/packages/provider-omo/src/server/turn.ts
 @@ -0,0 +1,672 @@
@@ -11591,9 +11800,9 @@ index 00000000..1debdccc
 +    }
 +  });
 +
-+  /** The reply OmO ended its latest run on. */
++  /** The latest reply, once the agent had nothing left to do after it. */
 +  let closingReply: StreamItem | undefined;
-+  const endRun = () => {
++  const noteClosingReply = () => {
 +    const latestMessage = `${turnKey}:message:${messageCount}:`;
 +    closingReply = [...stream.values()].findLast(
 +      ({ kind, isShown, nativeItemId }) =>
@@ -11955,7 +12164,7 @@ index 00000000..1debdccc
 +    },
 +    showMessagePart,
 +    completeStream,
-+    endRun,
++    noteClosingReply,
 +    keepClosingReply,
 +    startTool,
 +    endTool,
@@ -12067,10 +12276,10 @@ index 00000000..9d1fbeab
 +});
 diff --git a/packages/provider-omo/src/server/turnProgress.ts b/packages/provider-omo/src/server/turnProgress.ts
 new file mode 100644
-index 00000000..7b26cc7a
+index 00000000..703d6e70
 --- /dev/null
 +++ b/packages/provider-omo/src/server/turnProgress.ts
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,55 @@
 +/**
 + * Tells when a T3 turn is over. One prompt can lead to no OmO run, to one, or to several, and
 + * OmO answers a prompt before or after the run it caused has started.
@@ -12081,9 +12290,11 @@ index 00000000..7b26cc7a
 +  readonly commandAnswered: (id: string, startsRun: boolean) => boolean;
 +  readonly runStarted: () => void;
 +  readonly runSettled: () => void;
++  readonly runsStarted: () => number;
++  /** Another run follows the one that is ending. */
++  readonly awaitRun: () => void;
 +  /** Gives up on a run that was announced but never came. */
 +  readonly stopAwaitingRun: () => void;
-+  readonly awaitsRun: () => boolean;
 +  readonly isRunning: () => boolean;
 +  readonly isOver: () => boolean;
 +}
@@ -12113,10 +12324,13 @@ index 00000000..7b26cc7a
 +    runSettled: () => {
 +      running = false;
 +    },
++    runsStarted: () => runsStarted,
++    awaitRun: () => {
++      awaitsRun = true;
++    },
 +    stopAwaitingRun: () => {
 +      awaitsRun = false;
 +    },
-+    awaitsRun: () => awaitsRun,
 +    isRunning: () => running,
 +    isOver: () => unanswered.size === 0 && !running && !awaitsRun,
 +  };
@@ -12246,14 +12460,14 @@ index 00000000..fada423e
 +}
 diff --git a/packages/provider-omo/src/server/wire.test.ts b/packages/provider-omo/src/server/wire.test.ts
 new file mode 100644
-index 00000000..3168b3e4
+index 00000000..6d93c827
 --- /dev/null
 +++ b/packages/provider-omo/src/server/wire.test.ts
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,81 @@
 +import { assert, it } from "@effect/vitest";
 +
 +import { omoRecordingEvents } from "./recordings.testkit.ts";
-+import type { OmoEvent } from "./wire.ts";
++import { decodeOmoEvent, type OmoEvent } from "./wire.ts";
 +
 +const eventsOf = <Type extends OmoEvent["type"]>(recording: string, type: Type) =>
 +  omoRecordingEvents(recording).filter(
@@ -12292,6 +12506,20 @@ index 00000000..3168b3e4
 +  );
 +});
 +
++it("drops the reminder of a running terminal but not the news that OmO ended one", () => {
++  const terminal = "Background terminal session bash_7 (bash up.sh proxy > proxy.log 2>&1)";
++  const notices = [
++    `${terminal} has been running for 10 minutes. Nothing stops it automatically; stop it now with kill_bash({ bash_id: "bash_7" }) if it is no longer needed.`,
++    `${terminal} was stopped automatically after 60 minutes (auto-reap).`,
++  ].map((message) =>
++    decodeOmoEvent({ type: "extension_ui_request", id: "n", method: "notify", message }),
++  );
++  assert.deepEqual(
++    notices.map((event) => event?.type),
++    [undefined, "notice"],
++  );
++});
++
 +it("keeps what a finished run still waits for", () => {
 +  const last = eventsOf("steer", "lifecycle").at(-1)?.lifecycle;
 +  assert.equal(last?.state, "waiting_background");
@@ -12319,10 +12547,10 @@ index 00000000..3168b3e4
 +});
 diff --git a/packages/provider-omo/src/server/wire.ts b/packages/provider-omo/src/server/wire.ts
 new file mode 100644
-index 00000000..c5aa6759
+index 00000000..7acfd5ba
 --- /dev/null
 +++ b/packages/provider-omo/src/server/wire.ts
-@@ -0,0 +1,742 @@
+@@ -0,0 +1,754 @@
 +// What OmO's RPC sends, as far as T3 reads it. Anything OmO leaves out decodes to undefined.
 +import * as Predicate from "effect/Predicate";
 +
@@ -12387,6 +12615,10 @@ index 00000000..c5aa6759
 +  /** `provider/model` that wrote an assistant message. */
 +  readonly model: string | undefined;
 +  readonly usage: OmoUsage | undefined;
++  /** Why an assistant message ended: `stop` when the agent has nothing left to do. */
++  readonly stopReason: string | undefined;
++  /** `compaction` when OmO ended the run to compact its context, after which it goes on by itself. */
++  readonly abortSource: string | undefined;
 +  readonly toolCallId: string | undefined;
 +  readonly isError: boolean;
 +  readonly details: unknown;
@@ -12663,6 +12895,8 @@ index 00000000..c5aa6759
 +    customType: omoString(message, "customType"),
 +    model: provider === undefined || model === undefined ? undefined : `${provider}/${model}`,
 +    usage: decodeUsage(message),
++    stopReason: omoString(message, "stopReason"),
++    abortSource: omoString(message, "abortSource"),
 +    toolCallId: omoString(message, "toolCallId"),
 +    isError: omoField(message, "isError") === true,
 +    details: omoField(message, "details"),
@@ -12801,6 +13035,10 @@ index 00000000..c5aa6759
 +  };
 +}
 +
++/** Tells the agent how to end a terminal it left running. T3 lists the running ones itself. */
++const TERMINAL_REMINDER =
++  /^Background terminal session \S+ \([\s\S]*\) has been running for \d+ minutes?\./;
++
 +function decodeUiRequest(record: OmoRecord): OmoEvent | undefined {
 +  const id = omoString(record, "id");
 +  const method = omoString(record, "method");
@@ -12846,10 +13084,12 @@ index 00000000..c5aa6759
 +      };
 +    case "notify": {
 +      const level = omoString(record, "notifyType");
++      const message = omoString(record, "message") ?? "";
++      if (TERMINAL_REMINDER.test(message)) return undefined;
 +      return {
 +        type: "notice",
 +        level: level === "error" || level === "warning" ? level : "info",
-+        message: omoString(record, "message") ?? "",
++        message,
 +      };
 +    }
 +    case "setStatus": {
