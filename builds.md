@@ -24,3 +24,4 @@
 - 2026-12-24 [v0.1.17-t3kube.10](https://github.com/Mach1212/t3code-fork/releases/tag/v0.1.17-t3kube.10)
 - 2026-12-24 [v0.1.17-t3kube.11](https://github.com/Mach1212/t3code-fork/releases/tag/v0.1.17-t3kube.11)
 - 2026-12-24 [v0.1.17-t3kube.12](https://github.com/Mach1212/t3code-fork/releases/tag/v0.1.17-t3kube.12)
+- 2026-12-24 [v0.1.17-t3kube.13](https://github.com/Mach1212/t3code-fork/releases/tag/v0.1.17-t3kube.13)
