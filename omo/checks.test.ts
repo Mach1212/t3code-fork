@@ -16,7 +16,12 @@ import * as Schema from "effect/Schema";
 import { OmoSettings } from "../settings.ts";
 import { OmoAdapterDriver } from "./adapter.ts";
 
-const { OMO_CHECK_BIN = "", OMO_CHECK_PACKAGE = "", OMO_CHECK_DIR = "" } = process.env;
+const {
+  OMO_CHECK_BIN = "",
+  OMO_CHECK_LATE_BIN = "",
+  OMO_CHECK_PACKAGE = "",
+  OMO_CHECK_DIR = "",
+} = process.env;
 const MODEL = "claude-fable-5-2";
 const SUBAGENTS = 7;
 const FILES = 95;
@@ -133,6 +138,10 @@ async function replyTo(messages: string): Promise<Reply> {
               subagent(`together-${String(n)}`, `CHILD_TOGETHER ${String(n)}`, true),
             ),
           };
+    case "fill":
+      return readers.main.reads < 12 ? readNext(readers.main) : { text: "FILLED" };
+    case "steered":
+      return { text: "STEER_DONE" };
     case "read":
       if (readers.main.summaries === 0) return readNext(readers.main);
       return { text: messages.includes("STEERED") ? "READ_DONE with the steer" : "READ_DONE" };
@@ -295,20 +304,13 @@ const prepare = Effect.promise(async () => {
 
 /** The adapter knows these messages of OmO's by their wording alone. */
 const checkWording = () => {
-  const code = NodeFs.readdirSync(OMO_CHECK_PACKAGE, { recursive: true, withFileTypes: true })
+  const text = " has been running for ";
+  const files = NodeFs.readdirSync(OMO_CHECK_PACKAGE, { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".js"))
-    .map((entry) => NodeFs.readFileSync(NodePath.join(entry.parentPath, entry.name), "utf8"));
-  for (const [title, text] of [
-    ["reminders of a running terminal keep their wording", " has been running for "],
-    ["a subagent's compaction keeps its wording", "Paused to compact the conversation"],
-    [
-      "the refusal of a message during a compaction keeps its wording",
-      "Cannot submit a prompt while compaction is in progress",
-    ],
-  ] as const) {
-    const files = code.filter((content) => content.includes(text)).length;
-    verdict(title, files > 0, `"${text}" in ${String(files)} files`);
-  }
+    .map((entry) => NodeFs.readFileSync(NodePath.join(entry.parentPath, entry.name), "utf8"))
+    .filter((content) => content.includes(text)).length;
+  const detail = `"${text}" in ${String(files)} files`;
+  verdict("reminders of a running terminal keep their wording", files > 0, detail);
 };
 
 it.live(
@@ -324,25 +326,29 @@ it.live(
       );
       const wakes =
         yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
-      const adapter = yield* OmoAdapterDriver.create({
-        instanceId: ProviderInstanceId.make("omo"),
-        displayName: undefined,
-        accentColor: undefined,
-        environment: [],
-        enabled: true,
-        config: Schema.decodeSync(OmoSettings)({ binaryPath: OMO_CHECK_BIN }),
-      }).pipe(
-        Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
-          offer: (request) => Queue.offer(wakes, request).pipe(Effect.asVoid),
-          take: Queue.take(wakes),
-        }),
-      );
-      const open = (runtimeMode: "approval-required" | "full-access") =>
-        AdapterHarness.open(adapter, {
+      const open = Effect.fnUntraced(function* (
+        runtimeMode: "approval-required" | "full-access",
+        binaryPath = OMO_CHECK_BIN,
+      ) {
+        const adapter = yield* OmoAdapterDriver.create({
+          instanceId: ProviderInstanceId.make("omo"),
+          displayName: undefined,
+          accentColor: undefined,
+          environment: [],
+          enabled: true,
+          config: Schema.decodeSync(OmoSettings)({ binaryPath }),
+        }).pipe(
+          Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
+            offer: (request) => Queue.offer(wakes, request).pipe(Effect.asVoid),
+            take: Queue.take(wakes),
+          }),
+        );
+        return yield* AdapterHarness.open(adapter, {
           model: `anthropic/${MODEL}`,
           runtimeMode,
           cwd: NodePath.join(OMO_CHECK_DIR, "work"),
         });
+      });
 
       checkWording();
 
@@ -371,6 +377,40 @@ it.live(
         );
         yield* turn.interrupt();
       }).pipe(Effect.scoped);
+
+      yield* Effect.gen(function* () {
+        const late = yield* open("full-access", OMO_CHECK_LATE_BIN);
+        const thread = yield* late.ensureThread();
+        yield* thread.turn("DO:fill");
+        const compaction = holdAnswers();
+        const turn = yield* thread.compact();
+        yield* compaction.asked;
+        yield* turn.steer("DO:steered");
+        yield* late.awaitEventOf("steer.updated", ({ status }) => status === "pending");
+        yield* compaction.release;
+        yield* turn.awaitTerminal();
+        const refusals = NodePath.join(OMO_CHECK_DIR, "refused.txt");
+        const refused = NodeFs.existsSync(refusals)
+          ? NodeFs.readFileSync(refusals, "utf8").trim().split("\n").length
+          : 0;
+        verdict(
+          "a message that OmO refuses because it compacts is sent again",
+          late.assistantText(turn).includes("STEER_DONE"),
+          `refused ${String(refused)} times, "${late.assistantText(turn)}"`,
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.catch((error) =>
+          Effect.sync(() =>
+            verdict(
+              "a message that OmO refuses because it compacts is sent again",
+              false,
+              error.message,
+            ),
+          ),
+        ),
+      );
+      Object.assign(readers.main, { reads: 0, summaries: 0 });
 
       const harness = yield* open("full-access");
       const thread = yield* harness.ensureThread();
@@ -461,6 +501,22 @@ it.live(
         "a subagent that compacts its context stays working until it is done",
         readers.child.summaries > 0 && !states.includes("failed") && states.at(-1) === "completed",
         `compacted ${String(readers.child.summaries)} times, ${[...new Set(states)].join(" ")}`,
+      );
+      const reasons = NodeFs.readdirSync(NodePath.join(OMO_CHECK_DIR, "agent", "projects"), {
+        recursive: true,
+        withFileTypes: true,
+      })
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+        .flatMap((entry) =>
+          NodeFs.readFileSync(NodePath.join(entry.parentPath, entry.name), "utf8").split("\n"),
+        )
+        .filter((line) => line.includes('"abortSource":"compaction"'))
+        .map((line) => JSON.parse(line).message?.errorMessage);
+      verdict(
+        "its log gives the reason of the pause",
+        reasons.length > 0 &&
+          reasons.every((reason) => typeof reason === "string" && reason !== ""),
+        JSON.stringify(reasons),
       );
 
       result = yield* say("/goal DO:goal First goal");

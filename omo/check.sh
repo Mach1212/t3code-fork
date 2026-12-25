@@ -25,7 +25,8 @@ if [ ! -d "$package" ]; then
 fi
 package=$(cd "$package" && pwd -P)
 printf '#!/bin/sh\nexport OMO_RUNTIME=node\nexec "%s" "%s/bin/omo.js" "$@"\n' "$node" "$package" > "$work/omo"
-chmod +x "$work/omo"
+printf '#!/bin/sh\nexec "%s" "%s/late-compaction.mjs" "%s/omo" "$@"\n' "$node" "$here" "$work" > "$work/omo-late"
+chmod +x "$work/omo" "$work/omo-late"
 "$work/omo" --version < /dev/null || exit 1
 
 mkdir -p "$work/models"
@@ -37,7 +38,8 @@ for try in 1 2; do
   dir=$work/run-$try
   mkdir -p "$dir/agent" "$dir/home"
   cp "$work/models/models-store.json" "$dir/agent/"
-  (cd "$adapter" && OMO_CHECK_BIN=$work/omo OMO_CHECK_PACKAGE=$package OMO_CHECK_DIR=$dir \
+  (cd "$adapter" && OMO_CHECK_BIN=$work/omo OMO_CHECK_LATE_BIN=$work/omo-late \
+    OMO_CHECK_PACKAGE=$package OMO_CHECK_DIR=$dir \
     vp test run "$test") > "$work/test.log" 2>&1
   code=$?
   echo "== run $try"

@@ -1479,10 +1479,10 @@ index 00000000..8efbf458
 +} satisfies OrchestrationV2ProviderCapabilities;
 diff --git a/packages/provider-omo/src/server/childThreads.ts b/packages/provider-omo/src/server/childThreads.ts
 new file mode 100644
-index 00000000..badf6b03
+index 00000000..db8fae45
 --- /dev/null
 +++ b/packages/provider-omo/src/server/childThreads.ts
-@@ -0,0 +1,849 @@
+@@ -0,0 +1,859 @@
 +// Shows OmO's subagents and workflows as T3 subagents, each with a thread of its own.
 +import type {
 +  ModelSelection,
@@ -1513,7 +1513,6 @@ index 00000000..badf6b03
 +import {
 +  isOmoDagTask,
 +  isOmoDagTaskToBe,
-+  isOmoTaskPaused,
 +  omoDagOutline,
 +  omoDagStatus,
 +  omoDagWorkflow,
@@ -1522,6 +1521,7 @@ index 00000000..badf6b03
 +  omoNodeStatus,
 +  omoNodeTask,
 +  omoSubagentStatus,
++  omoTaskLabel,
 +  omoTaskProgress,
 +  omoTaskResult,
 +  omoTaskTitle,
@@ -1834,15 +1834,24 @@ index 00000000..badf6b03
 +    }
 +  });
 +
-+  /** Whether OmO goes on with a task it paused, which it does once it has compacted the context. */
++  /**
++   * Whether OmO lists the task as failed only because it ended the run to compact the context, and
++   * goes on with it. The task's error is then the reason its session gives for the pause.
++   */
 +  const goesOnAfterPause = Effect.fnUntraced(function* (task: OmoTask) {
++    const { childSessionId, errorMessage, status } = task;
++    if (status !== "error" || errorMessage === undefined) return false;
 +    const tracked = [...subagents.values(), ...nodes.values()].find(
-+      ({ child }) =>
-+        child.transcript !== undefined && child.transcript.sessionId === task.childSessionId,
++      ({ child, subagent }) =>
++        child.transcript !== undefined &&
++        child.transcript.sessionId === childSessionId &&
++        subagent !== undefined &&
++        isOrchestrationV2WorkActive(subagent.status),
 +    );
 +    if (tracked === undefined) return false;
 +    yield* showTranscript(tracked.child, task);
-+    return tracked.child.transcript?.isCompacted === true;
++    const pause = tracked.child.transcript?.pause;
++    return pause?.reason !== undefined && pause.isCompacted && errorMessage.includes(pause.reason);
 +  });
 +
 +  /** Shows what the subagent's session gained since the last look, and how it ended. */
@@ -2235,7 +2244,7 @@ index 00000000..badf6b03
 +    tasks = yield* Effect.forEach(
 +      tasks,
 +      Effect.fnUntraced(function* (task) {
-+        return isOmoTaskPaused(task) && (yield* goesOnAfterPause(task))
++        return (yield* goesOnAfterPause(task))
 +          ? { ...task, status: "running", errorMessage: undefined }
 +          : task;
 +      }),
@@ -2272,6 +2281,7 @@ index 00000000..badf6b03
 +        if (taskId !== undefined) stepTasks.add(taskId);
 +      }
 +    },
++    labels: (): ReadonlyArray<string> => tasks.map(omoTaskLabel),
 +    /** What T3 shows of a subagent or workflow, for messages about it. */
 +    describe: (id: string) => {
 +      const tracked = subagents.get(id);
@@ -6422,10 +6432,10 @@ index 00000000..bb72e4c1
 +}
 diff --git a/packages/provider-omo/src/server/openRequests.ts b/packages/provider-omo/src/server/openRequests.ts
 new file mode 100644
-index 00000000..a910c72b
+index 00000000..c0f74c2e
 --- /dev/null
 +++ b/packages/provider-omo/src/server/openRequests.ts
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,262 @@
 +// The questions and approvals OmO is waiting on, shown in T3 until someone answers them.
 +import type {
 +  OrchestrationV2ExecutionNode,
@@ -6444,15 +6454,8 @@ index 00000000..a910c72b
 +
 +import type { OmoParentTurn } from "./childThreads.ts";
 +import { OMO_DRIVER_KIND, omoRef } from "./driverKind.ts";
-+import {
-+  describeOmoRequest,
-+  isOmoFeedbackDialog,
-+  omoRequestAnswer,
-+  omoTakesFeedback,
-+  type OmoAsk,
-+} from "./requests.ts";
++import { omoRequestAnswer, omoTakesFeedback, type OmoAsk } from "./requests.ts";
 +import type { OmoExitedError } from "./rpc.ts";
-+import type { OmoToolCall } from "./toolItems.ts";
 +import type { OmoRecord, OmoUiRequest } from "./wire.ts";
 +
 +/** The thread OmO asks in, and the turn the request shows in. A session starts without one. */
@@ -6531,10 +6534,11 @@ index 00000000..a910c72b
 +
 +  const show = Effect.fnUntraced(function* (
 +    request: OmoUiRequest,
++    ask: OmoAsk,
 +    thread: OmoAskingThread,
-+    toolCall: (id: string) => Pick<OmoToolCall, "name" | "args"> | undefined,
 +  ) {
-+    if (request.toolCallId !== undefined && isOmoFeedbackDialog(request)) {
++    // OmO asks for the reason in a second dialog for the same call.
++    if (request.toolCallId !== undefined && request.method === "input") {
 +      const feedback = feedbackByCall.get(request.toolCallId);
 +      if (feedback !== undefined) {
 +        feedbackByCall.delete(request.toolCallId);
@@ -6542,7 +6546,6 @@ index 00000000..a910c72b
 +      }
 +    }
 +    const { threadId, providerThreadId, turn } = thread;
-+    const ask = describeOmoRequest(request, toolCall);
 +    // OmO asks even on full access about a path it cannot look up, such as one inside a container.
 +    if (ask.type === "approval" && options.allowsEverything()) {
 +      return yield* answer(request, omoRequestAnswer(request, { decision: "accept" }));
@@ -6848,25 +6851,32 @@ index 00000000..5f159f66
 +}
 diff --git a/packages/provider-omo/src/server/requests.test.ts b/packages/provider-omo/src/server/requests.test.ts
 new file mode 100644
-index 00000000..53dd0fc5
+index 00000000..3df2f7f7
 --- /dev/null
 +++ b/packages/provider-omo/src/server/requests.test.ts
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,164 @@
 +import { assert, it } from "@effect/vitest";
 +
 +import { omoRecordingEvents, readOmoRecording } from "./recordings.testkit.ts";
 +import { describeOmoRequest, omoRequestAnswer } from "./requests.ts";
 +import type { OmoRecord, OmoUiRequest } from "./wire.ts";
 +
-+/** The requests of a recording with what T3 asks for each. */
-+function asked(recording: string) {
++/** The requests of a recording with what T3 asks for each. `change` alters what OmO sent. */
++function asked(
++  recording: string,
++  change: (request: OmoUiRequest) => OmoUiRequest = (request) => request,
++  subagents: ReadonlyArray<string> = [],
++) {
 +  const calls = new Map<string, { name: string; args: OmoRecord }>();
 +  return omoRecordingEvents(recording).flatMap((event) => {
 +    if (event.type === "tool_started") {
 +      calls.set(event.toolCallId, { name: event.toolName, args: event.args });
 +    }
 +    return event.type === "ui_request"
-+      ? [{ request: event.request, ask: describeOmoRequest(event.request, (id) => calls.get(id)) }]
++      ? [change(event.request)].map((request) => ({
++          request,
++          ask: describeOmoRequest(request, (id) => calls.get(id), subagents),
++        }))
 +      : [];
 +  });
 +}
@@ -6915,6 +6925,42 @@ index 00000000..53dd0fc5
 +  assert.equal(asks[2]?.prompt, "echo CHILD_OK > child.txt; cat child.txt");
 +});
 +
++it("recognizes permission requests however OmO words their titles", () => {
++  const reworded = (request: OmoUiRequest) =>
++    request.method === "select"
++      ? { ...request, title: request.title.replace("Permission required", "Please approve") }
++      : request;
++  for (const recording of ["permission", "permission-child"]) {
++    const asks = asked(recording, reworded).map(({ ask }) => ask);
++    assert.deepEqual(
++      asks,
++      asked(recording).map(({ ask }) => ask),
++    );
++  }
++});
++
++it("finds the subagent that asks by the name OmO has for it", () => {
++  const name = "Fix: the tests";
++  const details = {
++    permission: "bash",
++    targetKind: "command",
++    targets: ["pnpm test"],
++    description: undefined,
++    preview: undefined,
++  };
++  const [, eval_, bash] = asked(
++    "permission-child",
++    (request) =>
++      request.method === "select"
++        ? { ...request, title: request.title.replace("st_01a29b27", name), permission: details }
++        : request,
++    ["Write the docs", name],
++  );
++  for (const asking of [eval_, bash]) {
++    assert.deepInclude(asking?.ask, { type: "approval", subagent: name, prompt: "pnpm test" });
++  }
++});
++
 +it("answers a question like OmO's own clients do", () => {
 +  const [question] = asked("question");
 +  assert.isDefined(question);
@@ -6951,7 +6997,7 @@ index 00000000..53dd0fc5
 +    options: ["Replace", "Keep"],
 +    permission: undefined,
 +  });
-+  const ask = describeOmoRequest(select, () => undefined);
++  const ask = describeOmoRequest(select, () => undefined, []);
 +  assert.deepInclude(ask.type === "questions" ? ask.questions[0] : undefined, {
 +    header: "Replace the goal?",
 +    question: "The current one is active.",
@@ -6975,10 +7021,10 @@ index 00000000..53dd0fc5
 +});
 diff --git a/packages/provider-omo/src/server/requests.ts b/packages/provider-omo/src/server/requests.ts
 new file mode 100644
-index 00000000..425e26f3
+index 00000000..7f39d0c0
 --- /dev/null
 +++ b/packages/provider-omo/src/server/requests.ts
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,247 @@
 +import type {
 +  OrchestrationV2UserInputQuestion,
 +  ProviderApprovalDecision,
@@ -7027,9 +7073,8 @@ index 00000000..425e26f3
 +  read: "file-read",
 +};
 +
-+/** A subagent's request reaches the parent as text only. */
-+const PERMISSION_TITLE =
-+  /^(?:([^\n]+): )?Permission required: ([^\n]+)\n\n([\s\S]*?)(?:\n\nPatterns:\n[\s\S]*)?$/;
++/** The first line ends in the permission. The next ones tell what it is for. */
++const APPROVAL_TITLE = /^(?:[^\n]*: )?([^\n]*)(?:\n\n([\s\S]*?))?(?:\n\nPatterns:\n[\s\S]*)?$/;
 +const TARGET_LABEL = /^(?:Command: \$ |[A-Z][a-z]+: )/;
 +
 +type ToolCall = { readonly name: string; readonly args: OmoRecord };
@@ -7100,31 +7145,44 @@ index 00000000..425e26f3
 +  };
 +}
 +
++/** The name OmO puts before the title when a subagent asks. */
++function askingSubagent(title: string, isOwn: boolean, subagents: ReadonlyArray<string>) {
++  const known = subagents.find((name) => title.startsWith(`${name}: `));
++  return known ?? (isOwn ? undefined : /^([^\n:]+): /.exec(title)?.[1]);
++}
++
++/** `subagents` are the names OmO has for them. */
 +export function describeOmoRequest(
 +  request: OmoUiRequest,
 +  toolCall: (id: string) => ToolCall | undefined,
++  subagents: ReadonlyArray<string>,
 +): OmoAsk {
 +  if (request.method === "question") {
 +    return { type: "questions", questions: request.questions.map(questionOf) };
 +  }
-+  if (request.method === "select") {
-+    const [, subagent, permission, body = ""] = PERMISSION_TITLE.exec(request.title) ?? [];
-+    if (permission !== undefined) {
-+      const call = request.toolCallId === undefined ? undefined : toolCall(request.toolCallId);
-+      return {
-+        type: "approval",
-+        subagent,
-+        permission,
-+        requestKind: REQUEST_KINDS[permission] ?? "command",
-+        prompt: approvalPrompt(permission, request.permission, body, call),
-+        reason:
-+          request.permission?.description ??
-+          (permission === "eval" && call !== undefined
-+            ? omoString(call.args, "summary")
-+            : undefined),
-+        options: approvalOptions(request.options),
-+      };
-+    }
++  // OmO leaves the details out of what a subagent asks, but takes the same answers.
++  if (
++    request.method === "select" &&
++    (request.permission !== undefined ||
++      (request.options.includes(ALLOW_ONCE) && request.options.includes(DENY)))
++  ) {
++    const call = request.toolCallId === undefined ? undefined : toolCall(request.toolCallId);
++    const isOwn = request.permission !== undefined || call !== undefined;
++    const subagent = askingSubagent(request.title, isOwn, subagents);
++    const title = request.title.slice(subagent === undefined ? 0 : subagent.length + 2);
++    const [, named, body = ""] = APPROVAL_TITLE.exec(title) ?? [];
++    const permission = request.permission?.permission ?? trimmedOr(named, "permission");
++    return {
++      type: "approval",
++      subagent,
++      permission,
++      requestKind: REQUEST_KINDS[permission] ?? "command",
++      prompt: approvalPrompt(permission, request.permission, body, call),
++      reason:
++        request.permission?.description ??
++        (permission === "eval" && call !== undefined ? omoString(call.args, "summary") : undefined),
++      options: approvalOptions(request.options),
++    };
 +  }
 +  const id = request.method;
 +  const [title = "", ...rest] = trimmedOr(request.title, "Question").split("\n");
@@ -7214,10 +7272,6 @@ index 00000000..425e26f3
 +  request.method === "select" &&
 +  request.toolCallId !== undefined &&
 +  request.options.includes(DENY_WITH_FEEDBACK);
-+
-+/** OmO asks for the reason in a second dialog for the same call. */
-+export const isOmoFeedbackDialog = (request: OmoUiRequest): boolean =>
-+  request.method === "input" && request.title === "Feedback" && request.toolCallId !== undefined;
 diff --git a/packages/provider-omo/src/server/rpc.test.ts b/packages/provider-omo/src/server/rpc.test.ts
 new file mode 100644
 index 00000000..f41b23cf
@@ -7585,10 +7639,10 @@ index 00000000..f1a26528
 +});
 diff --git a/packages/provider-omo/src/server/runtime.test.ts b/packages/provider-omo/src/server/runtime.test.ts
 new file mode 100644
-index 00000000..2e6b01b4
+index 00000000..fb56dd01
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.test.ts
-@@ -0,0 +1,1056 @@
+@@ -0,0 +1,1112 @@
 +import { assert, it } from "@effect/vitest";
 +import type { OrchestrationV2ProviderThread } from "@t3tools/contracts";
 +import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -7813,20 +7867,31 @@ index 00000000..2e6b01b4
 +  ),
 +);
 +
++const PAUSE_REASON = "Making room in the context";
++
 +/** What OmO writes to a subagent's session when it pauses it, and once it has compacted the context. */
 +const savedPause = {
 +  type: "message",
 +  id: "pause",
 +  timestamp: "2026-12-24T04:58:11.978Z",
-+  message: { role: "assistant", content: [], stopReason: "aborted", abortSource: "compaction" },
++  message: {
++    role: "assistant",
++    content: [],
++    stopReason: "aborted",
++    abortSource: "compaction",
++    errorMessage: PAUSE_REASON,
++  },
 +};
 +const savedSummary = { type: "compaction", id: "summary", timestamp: "2026-12-24T04:59:00.871Z" };
 +
 +/**
 + * Starts two subagents, after which OmO ends the second and lists the first, whose session holds
-+ * `saved`, as paused.
++ * `saved`, as failed with `error`.
 + */
-+const pauseSubagent = Effect.fnUntraced(function* (saved: ReadonlyArray<OmoRecord>) {
++const pauseSubagent = Effect.fnUntraced(function* (
++  saved: ReadonlyArray<OmoRecord>,
++  error = PAUSE_REASON,
++) {
 +  const fileSystem = yield* FileSystem.FileSystem;
 +  const path = yield* Path.Path;
 +  const [first = []] = recordedRuns("subagent-bg");
@@ -7859,9 +7924,7 @@ index 00000000..2e6b01b4
 +  const thread = yield* harness.ensureThread();
 +  yield* thread.turn("Start two subagents.");
 +  const ended = { status: "completed", final_response: "Done." };
-+  yield* emit(
-+    listTasks({ status: "error", error_message: "Paused to compact the conversation" }, ended),
-+  );
++  yield* emit(listTasks({ status: "error", error_message: error }, ended));
 +  yield* harness.awaitEventOf(
 +    "subagent.updated",
 +    ({ subagent }) => subagent.status === "completed",
@@ -7896,17 +7959,19 @@ index 00000000..2e6b01b4
 +  ),
 +);
 +
-+it.effect("shows a subagent as failed when OmO could not compact its context", () =>
++it.effect.each([
++  // The summary is that of the pause before.
++  ["could not compact its context", [savedPause, savedSummary, savedPause], PAUSE_REASON],
++  ["failed after it compacted its context", [savedPause, savedSummary], "The model is gone"],
++] as const)("shows a subagent as failed that %s", ([, saved, error]) =>
 +  run(
 +    Effect.gen(function* () {
-+      // The summary is that of the pause before.
-+      const saved = [savedPause, savedSummary, savedPause];
-+      const { harness, notices } = yield* pauseSubagent(saved);
++      const { harness, notices } = yield* pauseSubagent(saved, error);
 +      assert.deepEqual(
 +        harness.subagents().map(({ status }) => status),
 +        ["failed", "completed"],
 +      );
-+      assert.deepEqual(notices(), ["Paused to compact the conversation"]);
++      assert.deepEqual(notices(), [error]);
 +    }),
 +  ),
 +);
@@ -7974,7 +8039,7 @@ index 00000000..2e6b01b4
 +      yield* Effect.forEach(omoRun("Done by itself."), emit, { discard: true });
 +      yield* Queue.take(wakes);
 +      // Shown only after the run's end before it has been taken in.
-+      yield* emit(permissionDialog("child", "st_01a29b27: Permission required: bash"));
++      yield* emit(permissionDialog("child", "bash", "st_01a29b27"));
 +      yield* harness.awaitRequest();
 +      assert.isNotEmpty(pendingIds(thread.currentProviderThread()));
 +
@@ -8411,21 +8476,22 @@ index 00000000..2e6b01b4
 +  ),
 +);
 +
-+it.effect("sends a message again that OmO refused because it compacts", () =>
++/** Refuses the message once and then takes it. */
++const refuseSteerOnce = (next: ReadonlyArray<OmoRecord>): FakeOmoHandler => {
++  let isRefused = false;
++  return (request, send) => {
++    if (isRefused) return takeSteer(request, send);
++    isRefused = true;
++    return Effect.succeed({ error: "Not now.", next });
++  };
++};
++
++it.effect("sends a message again that OmO refused just before it told of a compaction", () =>
 +  run(
 +    Effect.gen(function* () {
-+      let isRefused = false;
 +      const { compacting, emit, harness, turn } = yield* steerDuringCompaction(
 +        [runStart],
-+        (request, send) => {
-+          if (isRefused) return takeSteer(request, send);
-+          isRefused = true;
-+          return Effect.succeed({
-+            error:
-+              "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
-+            next: [compactionStart],
-+          });
-+        },
++        refuseSteerOnce([compactionStart]),
 +      );
 +
 +      yield* turn.steer("Add tests.");
@@ -8435,6 +8501,46 @@ index 00000000..2e6b01b4
 +
 +      assert.equal(harness.assistantText(turn), "Fixed and tested.");
 +      assert.equal(harness.eventsOf("steer.updated").at(-1)?.status, "completed");
++    }),
++  ),
++);
++
++it.effect("sends a message again that OmO refused just after a compaction", () =>
++  run(
++    Effect.gen(function* () {
++      const { compacting, emit, harness, requestsOf, turn } = yield* steerDuringCompaction(
++        [runStart, compactionStart],
++        refuseSteerOnce([]),
++      );
++      yield* compacting;
++
++      yield* turn.steer("Add tests.");
++      yield* emit(compactionEnd);
++      yield* turn.awaitTerminal();
++
++      assert.equal(harness.assistantText(turn), "Fixed and tested.");
++      assert.lengthOf(requestsOf("prompt"), 3);
++    }),
++  ),
++);
++
++it.effect("shows a refusal that no compaction explains", () =>
++  run(
++    Effect.gen(function* () {
++      const { harness, requestsOf, turn } = yield* steerDuringCompaction(
++        [runStart],
++        refuseSteerOnce(testedRun),
++      );
++
++      yield* turn.steer("Add tests.");
++      yield* turn.awaitTerminal();
++
++      assert.lengthOf(requestsOf("prompt"), 2);
++      assert.equal(harness.eventsOf("steer.updated").at(-1)?.status, "cancelled");
++      const notices = harness
++        .turnItems(turn)
++        .flatMap((item) => (item.type === "system_notice" ? [item.message] : []));
++      assert.deepEqual(notices, ["Not now."]);
 +    }),
 +  ),
 +);
@@ -8521,13 +8627,17 @@ index 00000000..2e6b01b4
 +  ),
 +);
 +
-+const permissionDialog = (id: string, title: string) => ({
++const permissionDialog = (id: string, permission: string, subagent?: string) => ({
 +  type: "extension_ui_request",
 +  method: "select",
 +  id,
 +  toolCallId: `call-${id}`,
-+  title: `${title}\n\nCommand: $ make deploy`,
++  title: `${subagent === undefined ? "" : `${subagent}: `}Permission required: ${permission}\n\nCommand: $ make deploy`,
 +  options: ["Allow once", "Allow always", "Deny", "Deny with feedback"],
++  // OmO leaves this out of what a subagent asks.
++  ...(subagent === undefined
++    ? { permissionRequest: { permission, target: { kind: "command", values: ["make deploy"] } } }
++    : {}),
 +});
 +
 +it.effect("passes on why the user refused without asking them again", () =>
@@ -8546,7 +8656,7 @@ index 00000000..2e6b01b4
 +                      method: "input",
 +                      id: "why",
 +                      toolCallId: "call-ask",
-+                      title: "Feedback",
++                      title: "Why not?",
 +                    },
 +                  ]
 +                : omoRun("Understood.").slice(1),
@@ -8555,7 +8665,7 @@ index 00000000..2e6b01b4
 +      const { adapter } = yield* makeFakeOmoAdapter({
 +        prompt: omoReply({
 +          data: started,
-+          next: [{ type: "agent_start" }, permissionDialog("ask", "Permission required: bash")],
++          next: [{ type: "agent_start" }, permissionDialog("ask", "bash")],
 +        }),
 +        extension_ui_response: respond,
 +      });
@@ -8586,8 +8696,8 @@ index 00000000..2e6b01b4
 +          data: started,
 +          next: [
 +            { type: "agent_start" },
-+            permissionDialog("ask", "Permission required: external_directory"),
-+            permissionDialog("child", "ui-fleets: Permission required: external_directory"),
++            permissionDialog("ask", "external_directory"),
++            permissionDialog("child", "external_directory", "ui-fleets"),
 +          ],
 +        }),
 +        extension_ui_response: ({ uiRequestId, value }) =>
@@ -8626,8 +8736,8 @@ index 00000000..2e6b01b4
 +          data: started,
 +          next: [
 +            agentStart ?? {},
-+            permissionDialog("own", "Permission required: bash"),
-+            permissionDialog("child", "st_01a29b27: Permission required: bash"),
++            permissionDialog("own", "bash"),
++            permissionDialog("child", "bash", "st_01a29b27"),
 +            ...rest,
 +          ],
 +        }),
@@ -8647,10 +8757,10 @@ index 00000000..2e6b01b4
 +);
 diff --git a/packages/provider-omo/src/server/runtime.ts b/packages/provider-omo/src/server/runtime.ts
 new file mode 100644
-index 00000000..5f67fe96
+index 00000000..9319f51e
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.ts
-@@ -0,0 +1,1302 @@
+@@ -0,0 +1,1345 @@
 +// One OmO session: gives OmO's events to the T3 turn they belong to and keeps what outlives a turn.
 +import {
 +  isOrchestrationV2WorkActive,
@@ -8723,7 +8833,6 @@ index 00000000..5f67fe96
 +
 +const NO_PLAN_MODE = "OmO has no Plan mode";
 +/** How OmO refuses a message while it compacts its context. */
-+const COMPACTING_REFUSAL = "Cannot submit a prompt while compaction is in progress";
 +
 +const isExit = Schema.is(OmoExitedError);
 +
@@ -8752,11 +8861,15 @@ index 00000000..5f67fe96
 +  }
 +>;
 +
++type OmoAnswer = Extract<OmoEvent, { type: "response" }>;
++
 +type Command =
 +  /** One that sets or resumes a goal is answered before OmO starts to work towards it. */
 +  | { readonly type: "prompt"; readonly isForGoal: boolean }
 +  | { readonly type: "resume" }
 +  | { readonly type: "steer"; readonly clientMessageId: string }
++  /** Asks whether OmO compacts, which can be why it refused a message. */
++  | { readonly type: "state"; readonly refusal: OmoAnswer }
 +  | { readonly type: "compact" }
 +  | { readonly type: "interrupt" };
 +
@@ -8798,11 +8911,6 @@ index 00000000..5f67fe96
 +  delivered: "completed",
 +  removed: "cancelled",
 +  failed: "cancelled",
-+};
-+
-+const isFromSubagent = (request: OmoUiRequest) => {
-+  const ask = describeOmoRequest(request, () => undefined);
-+  return ask.type === "approval" && ask.subagent !== undefined;
 +};
 +
 +export const openOmoRuntime = Effect.fn("openOmoRuntime")(function* (
@@ -8896,6 +9004,8 @@ index 00000000..5f67fe96
 +  let isRunListening = false;
 +  let nextCommandId = 0;
 +  let isCompacting = false;
++  /** Whether OmO has compacted since it last took a message or T3 last sent a refused one again. */
++  let hasCompacted = false;
 +  let skills: ReadonlySet<string> = new Set();
 +  const contextWindows = new Map<string, number>();
 +  const heldNotices: Array<Extract<OmoEvent, { type: "notice" }>> = [];
@@ -9149,22 +9259,13 @@ index 00000000..5f67fe96
 +  const afterDelay = (delay: Duration.Duration, effect: Effect.Effect<void, OmoExitedError>) =>
 +    Effect.sleep(delay).pipe(Effect.andThen(permit.withPermit(effect)), Effect.forkIn(scope));
 +
-+  const handleAnswer = Effect.fnUntraced(function* (
++  const takeAnswer = Effect.fnUntraced(function* (
 +    active: ActiveTurn,
-+    answer: Extract<OmoEvent, { type: "response" }>,
++    command: Exclude<Command, { type: "state" }>,
++    answer: OmoAnswer,
 +  ) {
-+    const command = active.commands.get(answer.id)?.command;
-+    if (command === undefined) return;
 +    const { view } = active;
 +    const refusal = answer.success ? undefined : (answer.error ?? "OmO refused without a reason.");
-+    if (
-+      refusal?.startsWith(COMPACTING_REFUSAL) === true &&
-+      (command.type === "prompt" || command.type === "steer")
-+    ) {
-+      yield* holdMessage(active, answer.id, command);
-+      // OmO can refuse a message just before it tells of the compaction, or just after its end.
-+      return yield* afterDelay(HELD_MESSAGE_RETRY, sendHeldMessages(active));
-+    }
 +    active.commands.delete(answer.id);
 +    let startsRun = answer.success && answer.disposition === "started";
 +    switch (command.type) {
@@ -9212,12 +9313,62 @@ index 00000000..5f67fe96
 +    view.progress.commandAnswered(answer.id, startsRun);
 +  });
 +
++  /** Sends the refused message again when the refusal came from a compaction, or lets it stand. */
++  const takeRefusal = Effect.fnUntraced(function* (
++    active: ActiveTurn,
++    refusal: OmoAnswer,
++    state: OmoAnswer,
++  ) {
++    const command = active.commands.get(refusal.id)?.command;
++    const index = active.heldMessages.indexOf(refusal.id);
++    if (command === undefined || command.type === "state" || index < 0) return;
++    if (state.isCompacting) {
++      // OmO tells of the end of a compaction just before it takes messages again.
++      if (!isCompacting) yield* afterDelay(HELD_MESSAGE_RETRY, sendHeldMessages(active));
++      return;
++    }
++    if (hasCompacted) {
++      hasCompacted = false;
++      return yield* sendHeldMessages(active);
++    }
++    active.heldMessages.splice(index, 1);
++    yield* takeAnswer(active, command, refusal);
++  });
++
++  const handleAnswer = Effect.fnUntraced(function* (active: ActiveTurn, answer: OmoAnswer) {
++    const command = active.commands.get(answer.id)?.command;
++    if (command === undefined) return;
++    if (command.type === "state") {
++      active.commands.delete(answer.id);
++      yield* takeRefusal(active, command.refusal, answer);
++      active.view.progress.commandAnswered(answer.id, false);
++      return;
++    }
++    if (command.type === "prompt" || command.type === "steer") {
++      if (!answer.success) {
++        yield* holdMessage(active, answer.id, command);
++        const ask = { type: "state", refusal: answer } as const;
++        return yield* sendCommand(active, { type: "get_state" }, ask);
++      }
++      hasCompacted = false;
++    }
++    yield* takeAnswer(active, command, answer);
++  });
++
++  const describeRequest = (request: OmoUiRequest) =>
++    describeOmoRequest(request, (id) => calls.get(id)?.openTool(id), childThreads.labels());
++
++  const isFromSubagent = (request: OmoUiRequest) => {
++    const ask = describeRequest(request);
++    return ask.type === "approval" && ask.subagent !== undefined;
++  };
++
 +  const showRequest = Effect.fnUntraced(function* (request: OmoUiRequest) {
-+    yield* requests.show(
-+      request,
-+      { threadId, providerThreadId: thread?.id ?? null, turn: latestTurn },
-+      (id) => calls.get(id)?.openTool(id),
-+    );
++    yield* requests.show(request, describeRequest(request), {
++      threadId,
++      providerThreadId: thread?.id ?? null,
++      turn: latestTurn,
++    });
 +    yield* showActivity;
 +  });
 +
@@ -9423,8 +9574,10 @@ index 00000000..5f67fe96
 +    // Noted as it happens, since a held event is shown later.
 +    if (event.type === "run_started") background.runStarted();
 +    if (event.type === "run_settled") background.runSettled();
-+    if (event.type === "compaction_started") isCompacting = true;
-+    if (event.type === "compaction_ended") isCompacting = false;
++    if (event.type === "compaction_started" || event.type === "compaction_ended") {
++      isCompacting = event.type === "compaction_started";
++      hasCompacted = true;
++    }
 +    if (turn !== null) return yield* showRunEvent(turn, event);
 +    // What an earlier turn or a subagent left open does not belong to the run being held.
 +    if (event.type === "tool_ended" && calls.has(event.toolCallId)) return yield* endTool(event);
@@ -10584,10 +10737,10 @@ index 00000000..b5deb983
 +});
 diff --git a/packages/provider-omo/src/server/subagents.ts b/packages/provider-omo/src/server/subagents.ts
 new file mode 100644
-index 00000000..590b8d4a
+index 00000000..ed08ede2
 --- /dev/null
 +++ b/packages/provider-omo/src/server/subagents.ts
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,170 @@
 +import type {
 +  OrchestrationV2Subagent,
 +  OrchestrationV2SubagentWorkflow,
@@ -10616,14 +10769,10 @@ index 00000000..590b8d4a
 +
 +export const omoSubagentStatus = (status: string): SubagentStatus => STATUSES[status] ?? "running";
 +
-+/**
-+ * Whether OmO lists the subagent as failed because it ended the run to compact the context. It does
-+ * so when that did not work, but also for a moment when it did, until it starts the next run.
-+ */
-+export const isOmoTaskPaused = (task: OmoTask): boolean =>
-+  task.status === "error" && task.errorMessage === "Paused to compact the conversation";
-+
 +const nonBlank = (text: string | undefined) => text?.trim() || undefined;
++
++/** What OmO calls the subagent when it passes on what it asks. */
++export const omoTaskLabel = (task: OmoTask): string => task.name ?? task.summary ?? task.taskId;
 +
 +export const omoTaskTitle = (task: OmoTask): string =>
 +  nonBlank(task.summary) ?? nonBlank(task.name) ?? "Subagent";
@@ -11481,10 +11630,10 @@ index 00000000..d317c983
 +});
 diff --git a/packages/provider-omo/src/server/transcript.ts b/packages/provider-omo/src/server/transcript.ts
 new file mode 100644
-index 00000000..8778f829
+index 00000000..9255d30a
 --- /dev/null
 +++ b/packages/provider-omo/src/server/transcript.ts
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,272 @@
 +// OmO reports a subagent's messages and tool calls only in the subagent's own session file.
 +import * as DateTime from "effect/DateTime";
 +import * as Effect from "effect/Effect";
@@ -11530,8 +11679,8 @@ index 00000000..8778f829
 +  file: string | undefined;
 +  offset: number;
 +  isFirstPromptRead: boolean;
-+  /** Whether OmO has compacted the context since it last paused the subagent to do so. */
-+  isCompacted: boolean;
++  /** The last time OmO ended a run to compact the context: its reason, and whether it has done so. */
++  pause: { readonly reason: string | undefined; readonly isCompacted: boolean } | undefined;
 +  readonly openCalls: Map<string, OpenCall>;
 +}
 +
@@ -11540,7 +11689,7 @@ index 00000000..8778f829
 +  file: undefined,
 +  offset: 0,
 +  isFirstPromptRead: false,
-+  isCompacted: false,
++  pause: undefined,
 +  openCalls: new Map(),
 +});
 +
@@ -11594,11 +11743,15 @@ index 00000000..8778f829
 +  const entryId = omoString(entry, "id");
 +  const at = Option.getOrUndefined(DateTime.make(omoString(entry, "timestamp") ?? ""));
 +  const type = omoString(entry, "type");
-+  if (type === "compaction") transcript.isCompacted = true;
++  if (type === "compaction" && transcript.pause !== undefined) {
++    transcript.pause = { ...transcript.pause, isCompacted: true };
++  }
 +  if (type !== "message" || entryId === undefined || at === undefined) return [];
 +  const native = omoField(entry, "message");
 +  const message = decodeOmoMessage(native);
-+  if (message.abortSource === "compaction") transcript.isCompacted = false;
++  if (message.abortSource === "compaction") {
++    transcript.pause = { reason: message.errorMessage, isCompacted: false };
++  }
 +  const itemId = (suffix: string | number) => `${transcript.sessionId}:${suffix}`;
 +  switch (message.role) {
 +    case "user": {
@@ -12793,10 +12946,10 @@ index 00000000..6d93c827
 +});
 diff --git a/packages/provider-omo/src/server/wire.ts b/packages/provider-omo/src/server/wire.ts
 new file mode 100644
-index 00000000..111e1619
+index 00000000..d2644a1e
 --- /dev/null
 +++ b/packages/provider-omo/src/server/wire.ts
-@@ -0,0 +1,758 @@
+@@ -0,0 +1,763 @@
 +// What OmO's RPC sends, as far as T3 reads it. Anything OmO leaves out decodes to undefined.
 +import * as Predicate from "effect/Predicate";
 +
@@ -12865,6 +13018,7 @@ index 00000000..111e1619
 +  readonly stopReason: string | undefined;
 +  /** `compaction` when OmO ended the run to compact its context, after which it goes on by itself. */
 +  readonly abortSource: string | undefined;
++  readonly errorMessage: string | undefined;
 +  readonly toolCallId: string | undefined;
 +  readonly isError: boolean;
 +  readonly details: unknown;
@@ -13063,6 +13217,8 @@ index 00000000..111e1619
 +      readonly id: string;
 +      readonly success: boolean;
 +      readonly disposition: string | undefined;
++      /** From the answer to `get_state`. */
++      readonly isCompacting: boolean;
 +      readonly error: string | undefined;
 +    }
 +  /** A line OmO added to the session file. */
@@ -13145,6 +13301,7 @@ index 00000000..111e1619
 +    usage: decodeUsage(message),
 +    stopReason: omoString(message, "stopReason"),
 +    abortSource: omoString(message, "abortSource"),
++    errorMessage: omoString(message, "errorMessage"),
 +    toolCallId: omoString(message, "toolCallId"),
 +    isError: omoField(message, "isError") === true,
 +    details: omoField(message, "details"),
@@ -13437,6 +13594,7 @@ index 00000000..111e1619
 +    id,
 +    success: omoField(record, "success") === true,
 +    disposition: omoString(omoField(record, "data"), "disposition"),
++    isCompacting: omoField(omoField(record, "data"), "isCompacting") === true,
 +    error: omoString(record, "error"),
 +  };
 +}
