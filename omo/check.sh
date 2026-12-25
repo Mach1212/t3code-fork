@@ -15,7 +15,7 @@ node=${OMO_NODE:-$(command -v node)}
 work=$(mktemp -d)
 adapter=$source/packages/provider-omo
 test=src/server/omo-checks-$$.test.ts
-trap 'rm -rf "$work" "$adapter/$test"' EXIT
+trap 'chmod -R u+w "$work"; rm -rf "$work" "$adapter/$test"' EXIT
 export PATH="$source/node_modules/.bin:$PATH"
 
 package=$version

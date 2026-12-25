@@ -284,8 +284,13 @@ const prepare = Effect.promise(async () => {
   );
   write(
     ".omo/omo.jsonc",
-    JSON.stringify({ task: { default_concurrency: 0, global_concurrency: 0 } }),
+    JSON.stringify({
+      _migrations: ["2026-08-reasoning-unification"],
+      task: { default_concurrency: 0, global_concurrency: 0 },
+    }),
   );
+  // On a machine it is part of the image, where OmO cannot write.
+  NodeFs.chmodSync(NodePath.join(OMO_CHECK_DIR, ".omo"), 0o555);
   for (let part = 1; part <= FILES; part++) {
     const line = (_: unknown, n: number) =>
       `part ${String(part)}, line ${String(n)}: one of the values this file lists for the work, ${String((part * 7919 + n * 104_729) % 1_000_003)}`;
@@ -461,6 +466,14 @@ it.live(
         harness.requests().filter(({ status }) => status === "pending").length;
 
       let result = yield* say("DO:path");
+      const notices = result.items.flatMap((item) =>
+        item.type === "system_notice" ? [item.message] : [],
+      );
+      verdict(
+        "a chat starts without a warning, also about settings OmO cannot write to",
+        notices.length === 0,
+        notices.join("; ") || "none",
+      );
       verdict(
         "full access asks nothing, also about a path OmO cannot look up",
         result.text.includes("PATH_DONE") && harness.requests().length === 0,
