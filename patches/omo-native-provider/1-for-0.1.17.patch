@@ -7585,10 +7585,10 @@ index 00000000..f1a26528
 +});
 diff --git a/packages/provider-omo/src/server/runtime.test.ts b/packages/provider-omo/src/server/runtime.test.ts
 new file mode 100644
-index 00000000..9dc4aefb
+index 00000000..2e6b01b4
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.test.ts
-@@ -0,0 +1,1038 @@
+@@ -0,0 +1,1056 @@
 +import { assert, it } from "@effect/vitest";
 +import type { OrchestrationV2ProviderThread } from "@t3tools/contracts";
 +import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
@@ -8393,6 +8393,24 @@ index 00000000..9dc4aefb
 +  ),
 +);
 +
++it.effect("keeps the turn open for a message OmO queues just after its run has settled", () =>
++  run(
++    Effect.gen(function* () {
++      const [, ...firstRun] = omoRun("Fixed.");
++      const { harness, turn } = yield* steerDuringCompaction([runStart], (_request, send) =>
++        Effect.forEach([...firstRun, { type: "agent_idle" }], send, { discard: true }).pipe(
++          Effect.as({ data: { disposition: "queued" }, next: omoRun("Fixed and tested.") }),
++        ),
++      );
++
++      yield* turn.steer("Add tests.");
++      yield* turn.awaitTerminal();
++
++      assert.include(harness.assistantText(turn), "Fixed and tested.");
++    }),
++  ),
++);
++
 +it.effect("sends a message again that OmO refused because it compacts", () =>
 +  run(
 +    Effect.gen(function* () {
@@ -8629,10 +8647,10 @@ index 00000000..9dc4aefb
 +);
 diff --git a/packages/provider-omo/src/server/runtime.ts b/packages/provider-omo/src/server/runtime.ts
 new file mode 100644
-index 00000000..09fd115f
+index 00000000..5f67fe96
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.ts
-@@ -0,0 +1,1300 @@
+@@ -0,0 +1,1302 @@
 +// One OmO session: gives OmO's events to the T3 turn they belong to and keeps what outlives a turn.
 +import {
 +  isOrchestrationV2WorkActive,
@@ -9171,6 +9189,8 @@ index 00000000..09fd115f
 +        if (messageId === undefined) break;
 +        if (refusal === undefined && answer.disposition === "queued") {
 +          yield* emitSteer(active, messageId, "pending");
++          // OmO starts a run for a message it takes just after the last one has settled.
++          if (!view.progress.isRunning()) view.progress.awaitRun();
 +          break;
 +        }
 +        active.steers.delete(command.clientMessageId);
