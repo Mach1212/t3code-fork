@@ -1,8 +1,8 @@
-version: 0.1.17-t3kube.14
+version: 0.1.17-t3kube.15
 files:
-  - url: https://github.com/Mach1212/t3code-fork/releases/download/v0.1.17-t3kube.14/T3-Code-0.1.17-t3kube.14-x64.zip
-    sha512: G8oDSr5OSo019ns38glbb0acjlPmBopWro/eaDAY5ix+RLWJ/m9wJR3CXy09Dqr9KXFXcftRuXdtrBBMkkTxdw==
-    size: 242917365
-path: https://github.com/Mach1212/t3code-fork/releases/download/v0.1.17-t3kube.14/T3-Code-0.1.17-t3kube.14-x64.zip
-sha512: G8oDSr5OSo019ns38glbb0acjlPmBopWro/eaDAY5ix+RLWJ/m9wJR3CXy09Dqr9KXFXcftRuXdtrBBMkkTxdw==
-releaseDate: '2026-12-25T04:03:13.000Z'
+  - url: https://github.com/Mach1212/t3code-fork/releases/download/v0.1.17-t3kube.15/T3-Code-0.1.17-t3kube.15-x64.zip
+    sha512: 4k3mvc6DJFbnYTofBJnXvSo5+zg3KwhZUdam5cBMzXG1PFfPQq69hf0c7h9bbdTNttlepLFaUUmLufYMgr7Yvw==
+    size: 242917006
+path: https://github.com/Mach1212/t3code-fork/releases/download/v0.1.17-t3kube.15/T3-Code-0.1.17-t3kube.15-x64.zip
+sha512: 4k3mvc6DJFbnYTofBJnXvSo5+zg3KwhZUdam5cBMzXG1PFfPQq69hf0c7h9bbdTNttlepLFaUUmLufYMgr7Yvw==
+releaseDate: '2026-12-25T21:08:37.000Z'
