@@ -301,6 +301,10 @@ const checkWording = () => {
   for (const [title, text] of [
     ["reminders of a running terminal keep their wording", " has been running for "],
     ["a subagent's compaction keeps its wording", "Paused to compact the conversation"],
+    [
+      "the refusal of a message during a compaction keeps its wording",
+      "Cannot submit a prompt while compaction is in progress",
+    ],
   ] as const) {
     const files = code.filter((content) => content.includes(text)).length;
     verdict(title, files > 0, `"${text}" in ${String(files)} files`);
@@ -333,11 +337,42 @@ it.live(
           take: Queue.take(wakes),
         }),
       );
-      const harness = yield* AdapterHarness.open(adapter, {
-        model: `anthropic/${MODEL}`,
-        runtimeMode: "full-access",
-        cwd: NodePath.join(OMO_CHECK_DIR, "work"),
-      });
+      const open = (runtimeMode: "approval-required" | "full-access") =>
+        AdapterHarness.open(adapter, {
+          model: `anthropic/${MODEL}`,
+          runtimeMode,
+          cwd: NodePath.join(OMO_CHECK_DIR, "work"),
+        });
+
+      checkWording();
+
+      yield* Effect.gen(function* () {
+        const strict = yield* open("approval-required");
+        const turn = yield* (yield* strict.ensureThread()).startTurn("DO:subagent");
+        const seen = new Set<string>();
+        const reasons = () =>
+          strict
+            .turnItems(turn)
+            .flatMap((item) => (item.type === "approval_request" ? [item.reason ?? ""] : []));
+        const isFromSubagent = () => reasons().some((reason) => reason.includes("path-echo"));
+        while (seen.size < 10 && !isFromSubagent()) {
+          const request = yield* turn
+            .awaitRequest(({ id, status }) => status === "pending" && !seen.has(id))
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (request === undefined || request.kind === "user_input") break;
+          seen.add(request.id);
+          yield* turn.respond({ requestId: request.id, decision: "accept" });
+        }
+        const kinds = strict.requests().map(({ kind }) => kind);
+        verdict(
+          "without full access its permission prompts are recognized, also those of a subagent",
+          isFromSubagent() && !kinds.includes("user_input"),
+          `${kinds.join(" ")}, from the subagent ${String(isFromSubagent())}`,
+        );
+        yield* turn.interrupt();
+      }).pipe(Effect.scoped);
+
+      const harness = yield* open("full-access");
       const thread = yield* harness.ensureThread();
 
       /** Gives each run OmO starts by itself a turn, as T3 Code does, until none is left. */
@@ -384,8 +419,6 @@ it.live(
       });
       const openRequests = () =>
         harness.requests().filter(({ status }) => status === "pending").length;
-
-      checkWording();
 
       let result = yield* say("DO:path");
       verdict(

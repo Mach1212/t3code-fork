@@ -61,7 +61,7 @@ of that release appears until `patches/` changes. Earlier builds stay as they ar
 
 The adapter for OmO Native relies on things in OmO that an update can change.
 [A workflow](.github/workflows/check-omo.yml) tries npm's newest `omo-ai` once a day, and again when
-`patches/` changes: [`omo/check.sh`](omo/check.sh) runs that OmO through the adapter with a
+`patches/` or the checks change: [`omo/check.sh`](omo/check.sh) runs that OmO through the adapter with a
 scripted model. [`omo/checked.md`](omo/checked.md) lists the results.
 
 - **It passes**: its version goes into [`omo/approved`](omo/approved). t3kube's machines install
