@@ -123,8 +123,12 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add omo/checked.md omo/approved
           git commit --quiet -m "omo-ai $VERSION $result the checks"
-          git pull --quiet --rebase
-          git push --quiet
+          # Another workflow or a person may push at the same moment.
+          for try in 1 2 3 4 5; do
+            git pull --quiet --rebase && git push --quiet && exit 0
+            sleep 5
+          done
+          exit 1
 
       - name: Say so when it failed
         if: steps.check.outputs.code == '1'

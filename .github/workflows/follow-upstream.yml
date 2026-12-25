@@ -136,8 +136,12 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add builds.md
           git commit --quiet -m "build $NAME"
-          git pull --quiet --rebase
-          git push --quiet
+          # Another workflow or a person may push at the same moment.
+          for try in 1 2 3 4 5; do
+            git pull --quiet --rebase && git push --quiet && exit 0
+            sleep 5
+          done
+          exit 1
 
   # After the release is out, so that a failure here never holds up the Linux build. The update
   # feeds advance together once both signed apps are available.
@@ -223,4 +227,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add mac/latest-mac.yml mac/arm64/latest-mac.yml
           git commit --quiet -m "offer $NAME to Intel and Apple Silicon Macs"
-          git push --quiet
+          # Another workflow or a person may push at the same moment.
+          for try in 1 2 3 4 5; do
+            git pull --quiet --rebase && git push --quiet && exit 0
+            sleep 5
+          done
+          exit 1
