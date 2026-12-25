@@ -1,0 +1,130 @@
+name: Check OmO's newest version
+
+# T3 Code's adapter for OmO Native relies on things in OmO that an update can change. This tries
+# npm's newest omo-ai with the fork's current fixes (omo/check.sh) and notes the result in
+# omo/checked.md. A version that passes becomes the one in omo/approved, which t3kube's machines
+# install. Putting an older version back into omo/approved takes the machines back to it.
+on:
+  schedule:
+    - cron: "11 5 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to check without approving it or noting the result. Empty: npm's newest."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: check-omo
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  UPSTREAM: pingdotgg/t3code
+  # The Node that t3kube's machines run OmO on.
+  OMO_NODE_VERSION: 24.22.2
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Which version, and whether it is checked already
+        id: plan
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version=${VERSION_INPUT:-$(npm view omo-ai version)}
+          what="omo-ai $version with the fixes $(git rev-parse HEAD:patches | cut -c1-12)"
+          if [ -z "$VERSION_INPUT" ] && grep -qF "$what: " omo/checked.md; then
+            echo "Checked already: $(grep -F "$what: " omo/checked.md | tail -n 1)"
+            exit 0
+          fi
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          tag=${release%-t3kube.*}
+          package=$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM/$tag/package.json")
+          {
+            echo "version=$version"
+            echo "what=$what"
+            echo "tag=$tag"
+            echo "node=$(jq -r .engines.node <<< "$package")"
+            echo "pnpm=$(jq -r '.packageManager | sub("^pnpm@"; "") | sub("\\+.*$"; "")' <<< "$package")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: The Node of OmO
+        if: steps.plan.outputs.version != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.OMO_NODE_VERSION }}
+
+      - name: Keep where it is
+        if: steps.plan.outputs.version != ''
+        run: echo "OMO_NODE=$(command -v node)" >> "$GITHUB_ENV"
+
+      - name: The Node of T3 Code
+        if: steps.plan.outputs.version != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.plan.outputs.node }}
+
+      - name: T3 Code's source with the fixes
+        if: steps.plan.outputs.version != ''
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          PNPM: ${{ steps.plan.outputs.pnpm }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "$TAG" "https://github.com/$UPSTREAM.git" "$RUNNER_TEMP/src"
+          cd "$RUNNER_TEMP/src"
+          for dir in "$GITHUB_WORKSPACE"/patches/*/; do
+            for patch in "$dir"*.patch; do
+              git apply --index --3way "$patch" && continue 2
+              git reset --quiet --hard
+            done
+            echo "No version of ${dir#"$GITHUB_WORKSPACE/"} fits $TAG." >&2
+            exit 1
+          done
+          npm install --global --silent "pnpm@$PNPM"
+          pnpm install --no-frozen-lockfile --filter '@t3tools/provider-omo...' --filter '@t3tools/scripts...'
+
+      - name: Check
+        id: check
+        if: steps.plan.outputs.version != ''
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -o pipefail
+          code=0
+          omo/check.sh "$VERSION" "$RUNNER_TEMP/src" | tee "$RUNNER_TEMP/check.log" || code=$?
+          grep -E '^(==|ok |WRONG)' "$RUNNER_TEMP/check.log" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY" || true
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" != 2 ]
+
+      - name: Note the result
+        if: steps.check.outputs.code != '' && steps.check.outputs.code != '2' && inputs.version == ''
+        env:
+          CODE: ${{ steps.check.outputs.code }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          WHAT: ${{ steps.plan.outputs.what }}
+        run: |
+          set -euo pipefail
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ "$CODE" = 0 ]; then result=passed; else result=FAILED; fi
+          echo "- $(date -u +%F) $WHAT: [$result]($run)" >> omo/checked.md
+          [ "$result" = FAILED ] || echo "$VERSION" > omo/approved
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add omo/checked.md omo/approved
+          git commit --quiet -m "omo-ai $VERSION $result the checks"
+          git pull --quiet --rebase
+          git push --quiet
+
+      - name: Say so when it failed
+        if: steps.check.outputs.code == '1'
+        run: exit 1

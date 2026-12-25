@@ -57,6 +57,22 @@ If a Mac build fails, rerun the failed jobs. Both feeds stay on the previous bui
 If no file of a folder fits a release, that run fails, GitHub notifies the owner, and no build
 of that release appears until `patches/` changes. Earlier builds stay as they are.
 
+## Which OmO Native it works with
+
+The adapter for OmO Native relies on things in OmO that an update can change.
+[A workflow](.github/workflows/check-omo.yml) tries npm's newest `omo-ai` once a day, and again when
+`patches/` changes: [`omo/check.sh`](omo/check.sh) runs that OmO through the adapter with a
+scripted model. [`omo/checked.md`](omo/checked.md) lists the results.
+
+- **It passes**: its version goes into [`omo/approved`](omo/approved). t3kube's machines install
+  that version, not npm's newest.
+- **It fails twice in a row**: `omo/approved` stays as it is and the run fails.
+- **It could not be tried**, for example because npm did not answer: the run fails, nothing is
+  noted, and the next run tries again.
+
+To take the machines back to an older version, put it into `omo/approved`. The next version that
+passes replaces it.
+
 ## Changing what it carries
 
 - **Carry another change**: add `patches/<upstream PR number or a name>/1-<name>.patch`, a
