@@ -606,10 +606,10 @@ index 00000000..075ab9cb
 +export { OMO_DRIVER_KIND, OmoAdapterDriver, type OmoAdapterDriverEnv } from "./server/adapter.ts";
 diff --git a/packages/provider-omo/src/server/adapter.ts b/packages/provider-omo/src/server/adapter.ts
 new file mode 100644
-index 00000000..2cd7296a
+index 00000000..254470d9
 --- /dev/null
 +++ b/packages/provider-omo/src/server/adapter.ts
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,256 @@
 +// T3's adapter for OmO: opens sessions and reports what fails in them in T3's terms.
 +import {
 +  ProviderAdapterDriverCreateError,
@@ -806,8 +806,11 @@ index 00000000..2cd7296a
 +  };
 +}
 +
-+const makeOmoAdapter = Effect.fnUntraced(function* (options: OmoRuntimeOptions) {
++const makeOmoAdapter = Effect.fnUntraced(function* (
++  adapterOptions: Omit<OmoRuntimeOptions, "providerScope">,
++) {
 +  const context = yield* Effect.context<OmoAdapterDriverEnv>();
++  const options = { ...adapterOptions, providerScope: yield* Effect.scope };
 +  return ProviderAdapter.ProviderAdapter.of({
 +    instanceId: options.instanceId,
 +    driver,
@@ -6305,6 +6308,225 @@ index 00000000..c41512b4
 +export const OmoMaintenanceResolver: ProviderMaintenanceCapabilitiesResolver = {
 +  resolve: resolveOmoMaintenance,
 +};
+diff --git a/packages/provider-omo/src/server/memoryCleanup.test.ts b/packages/provider-omo/src/server/memoryCleanup.test.ts
+new file mode 100644
+index 00000000..39b22abd
+--- /dev/null
++++ b/packages/provider-omo/src/server/memoryCleanup.test.ts
+@@ -0,0 +1,148 @@
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import { assert, it } from "@effect/vitest";
++import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
++import { ThreadId } from "@t3tools/contracts";
++import { AgentScope } from "@t3tools/shared/AgentScope";
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import * as Deferred from "effect/Deferred";
++import * as Effect from "effect/Effect";
++import * as Exit from "effect/Exit";
++import * as FileSystem from "effect/FileSystem";
++import * as Scope from "effect/Scope";
++
++import { openOmoSession } from "./session.ts";
++
++/** Ends, and says so in the file it is given, when it is told to. */
++const CLEANUP = `
++import { writeFileSync } from "node:fs";
++process.on("SIGTERM", () => { writeFileSync(process.argv[2], "over"); process.exit(0); });
++setInterval(() => {}, 60_000);
++process.stdout.write(String(process.pid));
++`;
++
++/** Starts its cleanup when it is stopped, as OmO does. */
++const fakeOmo = (cleanup: string | undefined, directory: string) => `
++import { spawn } from "node:child_process";
++import { writeFileSync } from "node:fs";
++import { createInterface } from "node:readline";
++createInterface({ input: process.stdin }).on("line", (line) => {
++  const { id, type } = JSON.parse(line);
++  const data = { sessionId: "one", permissionPreset: "full-access", permissionPresetStatus: "applied" };
++  process.stdout.write(JSON.stringify({ id, type: "response", command: type, success: true, data }) + "\\n");
++});
++const cleanup = ${JSON.stringify(cleanup) ?? "undefined"};
++process.on("SIGTERM", () => {
++  if (cleanup === undefined) process.exit(0);
++  const child = spawn(process.execPath, [cleanup, ${JSON.stringify(`${directory}/over`)}], {
++    detached: true,
++    stdio: ["ignore", "pipe", "ignore"],
++  });
++  child.stdout.once("data", (pid) => {
++    writeFileSync(${JSON.stringify(`${directory}/pid`)}, pid);
++    process.exit(0);
++  });
++});
++`;
++
++/** Opens and closes a session whose unit is the control group this test runs in. */
++const closeSession = Effect.fnUntraced(function* (withCleanup: boolean) {
++  const fileSystem = yield* FileSystem.FileSystem;
++  const directory = yield* fileSystem.makeTempDirectoryScoped();
++  const script = `${directory}/memory-run-supervisor.mjs`;
++  yield* fileSystem.writeFileString(script, CLEANUP);
++  const groups = (yield* fileSystem.readFileString("/proc/self/cgroup")).trim();
++  const unit = groups.slice(groups.lastIndexOf("/") + 1);
++  const providerScope = yield* Scope.make();
++  const sessionScope = yield* Scope.make();
++  const cleanupPid = fileSystem
++    .readFileString(`${directory}/pid`)
++    .pipe(Effect.orElseSucceed(() => undefined));
++  const endCleanup = cleanupPid.pipe(
++    Effect.map((pid) => {
++      if (pid === undefined) return;
++      try {
++        process.kill(Number(pid), "SIGTERM");
++      } catch {
++        // It has ended already.
++      }
++    }),
++  );
++  yield* Effect.addFinalizer(() => endCleanup);
++  const isOver = fileSystem.exists(`${directory}/over`).pipe(Effect.orDie);
++  const wasOverAtStop = yield* Deferred.make<boolean>();
++
++  yield* openOmoSession(
++    {
++      binaryPath: writeFakeCli({
++        directory,
++        name: "omo",
++        source: fakeOmo(withCleanup ? script : undefined, directory),
++      }),
++      launchArgs: [],
++      environment: process.env,
++      cwd: directory,
++      threadId: ThreadId.make("thread"),
++      runtimeMode: "full-access",
++      extensionPath: `${directory}/extension.mjs`,
++      mcpSession: undefined,
++      trackAgent: undefined,
++      providerScope,
++    },
++    undefined,
++  ).pipe(
++    Scope.provide(sessionScope),
++    // Other processes in the control group are not this test's.
++    Effect.provideService(FileSystem.FileSystem, {
++      ...fileSystem,
++      readDirectory: () => cleanupPid.pipe(Effect.map((pid) => (pid === undefined ? [] : [pid]))),
++    }),
++    Effect.provideService(AgentScope, {
++      ...AgentScope.defaultValue(),
++      wrap: ({ command, args }) => Effect.succeed({ command, args, unit }),
++      stop: () =>
++        isOver.pipe(
++          Effect.flatMap((over) => Deferred.succeed(wasOverAtStop, over)),
++          Effect.asVoid,
++        ),
++    }),
++  );
++  yield* Scope.close(sessionScope, Exit.void);
++
++  return { wasOverAtStop, endCleanup, providerScope };
++});
++
++const run = <A, E>(effect: Effect.Effect<A, E, NodeServices.NodeServices | Scope.Scope>) =>
++  effect.pipe(Effect.scoped, Effect.provide(NodeServices.layer));
++
++const isLinux = HostProcess.Platform.defaultValue() === "linux";
++
++it.live.skipIf(!isLinux)("closes at once and stops the unit when OmO's cleanup is over", () =>
++  run(
++    Effect.gen(function* () {
++      const { wasOverAtStop, endCleanup } = yield* closeSession(true);
++      assert.isFalse(yield* Deferred.isDone(wasOverAtStop));
++      yield* endCleanup;
++      assert.isTrue(yield* Deferred.await(wasOverAtStop));
++    }),
++  ),
++);
++
++it.live.skipIf(!isLinux)("stops the unit with the provider, also during a cleanup", () =>
++  run(
++    Effect.gen(function* () {
++      const { wasOverAtStop, providerScope } = yield* closeSession(true);
++      yield* Scope.close(providerScope, Exit.void);
++      assert.isTrue(yield* Deferred.isDone(wasOverAtStop));
++      assert.isFalse(yield* Deferred.await(wasOverAtStop));
++    }),
++  ),
++);
++
++it.live.skipIf(!isLinux)("stops the unit before the session is closed when nothing is left", () =>
++  run(
++    Effect.gen(function* () {
++      const { wasOverAtStop } = yield* closeSession(false);
++      assert.isTrue(yield* Deferred.isDone(wasOverAtStop));
++    }),
++  ),
++);
+diff --git a/packages/provider-omo/src/server/memoryCleanup.ts b/packages/provider-omo/src/server/memoryCleanup.ts
+new file mode 100644
+index 00000000..159ef0e4
+--- /dev/null
++++ b/packages/provider-omo/src/server/memoryCleanup.ts
+@@ -0,0 +1,59 @@
++// When a session closes, OmO tidies its memory in a process of its own, which outlives OmO.
++import { AgentScope } from "@t3tools/shared/AgentScope";
++import * as Duration from "effect/Duration";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import type * as Scope from "effect/Scope";
++
++const CLEANUP_SCRIPT = "memory-run-supervisor";
++// OmO gives up on a cleanup after 15 minutes and records that.
++const CLEANUP_LIMIT = Duration.minutes(16);
++const POLL_INTERVAL = Duration.seconds(1);
++
++const selectCleanups = Effect.fn("selectOmoCleanups")(function* (
++  pids: ReadonlyArray<string>,
++  unit: string,
++) {
++  const fileSystem = yield* FileSystem.FileSystem;
++  const read = (pid: string, file: string) =>
++    fileSystem.readFileString(`/proc/${pid}/${file}`).pipe(Effect.orElseSucceed(() => ""));
++  return yield* Effect.filter(
++    pids,
++    Effect.fnUntraced(function* (pid) {
++      if (!(yield* read(pid, "cmdline")).includes(CLEANUP_SCRIPT)) return false;
++      return (yield* read(pid, "cgroup")).split(/[/\n]/).includes(unit);
++    }),
++    { concurrency: 16 },
++  );
++});
++
++/**
++ * Stops what an exited OmO left in its unit, once a cleanup in it is over. The caller does not wait
++ * for that: it goes on in `providerScope`, and closing that scope stops the unit at once.
++ * Without `/proc` no cleanup is found, and the unit is stopped right away.
++ */
++export const stopOmoUnit = Effect.fn("stopOmoUnit")(function* (
++  unit: string,
++  providerScope: Scope.Scope,
++) {
++  const stop = (yield* AgentScope).stop(unit);
++  const fileSystem = yield* FileSystem.FileSystem;
++  const processes = yield* fileSystem
++    .readDirectory("/proc")
++    .pipe(Effect.orElseSucceed((): Array<string> => []));
++  let cleanups = yield* selectCleanups(
++    processes.filter((name) => /^\d+$/.test(name)),
++    unit,
++  );
++  if (cleanups.length === 0 || providerScope.state._tag === "Closed") return yield* stop;
++  yield* Effect.gen(function* () {
++    while (cleanups.length > 0) {
++      yield* Effect.sleep(POLL_INTERVAL);
++      cleanups = yield* selectCleanups(cleanups, unit);
++    }
++  }).pipe(
++    Effect.timeoutOption(CLEANUP_LIMIT),
++    Effect.ensuring(stop),
++    Effect.forkIn(providerScope, { startImmediately: true }),
++  );
++});
 diff --git a/packages/provider-omo/src/server/modelCapabilities.test.ts b/packages/provider-omo/src/server/modelCapabilities.test.ts
 new file mode 100644
 index 00000000..60d21c45
@@ -8757,10 +8979,10 @@ index 00000000..fb56dd01
 +);
 diff --git a/packages/provider-omo/src/server/runtime.ts b/packages/provider-omo/src/server/runtime.ts
 new file mode 100644
-index 00000000..9319f51e
+index 00000000..8c5846f1
 --- /dev/null
 +++ b/packages/provider-omo/src/server/runtime.ts
-@@ -0,0 +1,1345 @@
+@@ -0,0 +1,1348 @@
 +// One OmO session: gives OmO's events to the T3 turn they belong to and keeps what outlives a turn.
 +import {
 +  isOrchestrationV2WorkActive,
@@ -8790,6 +9012,7 @@ index 00000000..9319f51e
 +import type * as Path from "effect/Path";
 +import * as Queue from "effect/Queue";
 +import * as Schema from "effect/Schema";
++import type * as Scope from "effect/Scope";
 +import * as Semaphore from "effect/Semaphore";
 +import * as Stream from "effect/Stream";
 +
@@ -8843,6 +9066,7 @@ index 00000000..9319f51e
 +  readonly instanceId: ProviderInstanceId;
 +  readonly settings: OmoSettings;
 +  readonly environment: NodeJS.ProcessEnv;
++  readonly providerScope: Scope.Scope;
 +}
 +
 +/** Events that tell what a run does. The others hold for the session, whichever run it is in. */
@@ -8948,6 +9172,7 @@ index 00000000..9319f51e
 +      extensionPath: yield* writeOmoExtension(host.paths.providerStatusCacheDir),
 +      mcpSession,
 +      trackAgent: host.trackAgent,
++      providerScope: options.providerScope,
 +    },
 +    input.initialNativeThreadId,
 +  );
@@ -10108,10 +10333,10 @@ index 00000000..9319f51e
 +export type OmoRuntime = Effect.Success<ReturnType<typeof openOmoRuntime>>;
 diff --git a/packages/provider-omo/src/server/session.ts b/packages/provider-omo/src/server/session.ts
 new file mode 100644
-index 00000000..787416e1
+index 00000000..62c95535
 --- /dev/null
 +++ b/packages/provider-omo/src/server/session.ts
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,163 @@
 +// Starts OmO for one T3 thread and settles what must be settled before its first prompt.
 +import type { RuntimeMode, ThreadId } from "@t3tools/contracts";
 +import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
@@ -10129,6 +10354,7 @@ index 00000000..787416e1
 +  OMO_PRESET_BY_RUNTIME_MODE,
 +  type OmoLaunchSession,
 +} from "./launch.ts";
++import { stopOmoUnit } from "./memoryCleanup.ts";
 +import { makeOmoRpcConnection, OmoRpcError, type OmoRpcConnection } from "./rpc.ts";
 +import { omoField, omoNumber, omoString } from "./wire.ts";
 +
@@ -10145,6 +10371,8 @@ index 00000000..787416e1
 +  readonly extensionPath: string;
 +  readonly mcpSession: McpProviderSessionConfig | undefined;
 +  readonly trackAgent: ProviderHost["Service"]["trackAgent"];
++  /** Lives as long as the provider, so work a closed session left can end in it. */
++  readonly providerScope: Scope.Scope;
 +}
 +
 +/** The model a session is on, as T3 names models. */
@@ -10227,7 +10455,9 @@ index 00000000..787416e1
 +      env: launch.env,
 +    });
 +    // Finalizers run in reverse order: what OmO left running ends after OmO itself.
-+    if (unit !== undefined) yield* Effect.addFinalizer(() => agentScope.stop(unit));
++    if (unit !== undefined) {
++      yield* Effect.addFinalizer(() => stopOmoUnit(unit, options.providerScope));
++    }
 +    const connection = yield* makeOmoRpcConnection({
 +      command,
 +      args,

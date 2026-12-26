@@ -9,9 +9,13 @@ import { assert, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 
 import { OmoSettings } from "../settings.ts";
 import { OmoAdapterDriver } from "./adapter.ts";
@@ -318,6 +322,20 @@ const checkWording = () => {
   verdict("reminders of a running terminal keep their wording", files > 0, detail);
 };
 
+/** Whether each time OmO tidied its memory because a chat was closed is over. */
+const closingCleanups = () => {
+  const agents = NodePath.join(OMO_CHECK_DIR, "home", ".omo", "memory", "agents");
+  if (!NodeFs.existsSync(agents)) return [];
+  return NodeFs.readdirSync(agents, { recursive: true, withFileTypes: true })
+    .filter(
+      ({ name, parentPath }) =>
+        name === "ledger.json" &&
+        JSON.parse(NodeFs.readFileSync(NodePath.join(parentPath, name), "utf8")).origin ===
+          "shutdown",
+    )
+    .map(({ parentPath }) => NodeFs.existsSync(NodePath.join(parentPath, "outcome.json")));
+};
+
 it.live(
   "OmO keeps to what T3 Code relies on",
   () =>
@@ -334,6 +352,7 @@ it.live(
       const open = Effect.fnUntraced(function* (
         runtimeMode: "approval-required" | "full-access",
         binaryPath = OMO_CHECK_BIN,
+        sessionScope?: Scope.Scope,
       ) {
         const adapter = yield* OmoAdapterDriver.create({
           instanceId: ProviderInstanceId.make("omo"),
@@ -352,7 +371,7 @@ it.live(
           model: `anthropic/${MODEL}`,
           runtimeMode,
           cwd: NodePath.join(OMO_CHECK_DIR, "work"),
-        });
+        }).pipe(Scope.provide(sessionScope ?? (yield* Effect.scope)));
       });
 
       checkWording();
@@ -415,6 +434,36 @@ it.live(
           ),
         ),
       );
+      Object.assign(readers.main, { reads: 0, summaries: 0 });
+
+      yield* Effect.gen(function* () {
+        const sessionScope = yield* Scope.fork(yield* Effect.scope);
+        const cleanupsAtStop = yield* Deferred.make<ReadonlyArray<boolean>>();
+        // OmO's unit is the control group this check runs in.
+        const unit = NodeFs.readFileSync("/proc/self/cgroup", "utf8").trim().split("/").at(-1);
+        const closing = yield* open("full-access", OMO_CHECK_BIN, sessionScope).pipe(
+          Effect.provideService(AgentScope, {
+            ...AgentScope.defaultValue(),
+            wrap: ({ command, args }) => Effect.succeed({ command, args, unit }),
+            stop: () =>
+              Effect.suspend(() => Deferred.succeed(cleanupsAtStop, closingCleanups())).pipe(
+                Effect.asVoid,
+              ),
+          }),
+        );
+        // OmO leaves a chat alone that has less than 8 KB.
+        yield* (yield* closing.ensureThread()).turn("DO:fill");
+        yield* Scope.close(sessionScope, Exit.void);
+        const cleanups = yield* Deferred.await(cleanupsAtStop).pipe(
+          Effect.timeout("5 minutes"),
+          Effect.orElseSucceed(() => []),
+        );
+        verdict(
+          "OmO finishes tidying its memory after its chat is closed",
+          cleanups.length > 0 && cleanups.every(Boolean),
+          `${String(cleanups.length)} times, ${String(cleanups.filter(Boolean).length)} over when its processes were stopped`,
+        );
+      }).pipe(Effect.scoped);
       Object.assign(readers.main, { reads: 0, summaries: 0 });
 
       const harness = yield* open("full-access");
