@@ -222,6 +222,10 @@ const respond = (response: NodeHttp.ServerResponse, name: string, tokens: number
 const answer = async (body: string, response: NodeHttp.ServerResponse) => {
   const request = JSON.parse(body);
   const messages = JSON.stringify(request.messages ?? []);
+  // OmO's memory jobs have a model of their own, and the chat's messages inside another text.
+  if (request.model !== MODEL && !/"text":"(\/goal )?(DO:|CHILD_)/.test(messages)) {
+    return respond(response, request.model, 20_000, { text: "ok" });
+  }
   const reader = messages.includes("DO:") ? readers.main : readers.child;
   if (request.model === MODEL && model.refusals > 0) {
     model.refusals -= 1;
@@ -322,17 +326,16 @@ const checkWording = () => {
   verdict("reminders of a running terminal keep their wording", files > 0, detail);
 };
 
-/** Whether each time OmO tidied its memory because a chat was closed is over. */
+/** Whether what OmO started to tidy its memory with, as a chat was closed, has ended. One for each. */
 const closingCleanups = () => {
   const agents = NodePath.join(OMO_CHECK_DIR, "home", ".omo", "memory", "agents");
   if (!NodeFs.existsSync(agents)) return [];
   return NodeFs.readdirSync(agents, { recursive: true, withFileTypes: true })
-    .filter(
-      ({ name, parentPath }) =>
-        name === "ledger.json" &&
-        JSON.parse(NodeFs.readFileSync(NodePath.join(parentPath, name), "utf8")).origin ===
-          "shutdown",
-    )
+    .filter(({ name, parentPath }) => {
+      if (name !== "ledger.json") return false;
+      const run = JSON.parse(NodeFs.readFileSync(NodePath.join(parentPath, name), "utf8"));
+      return run.origin === "shutdown" && run.pid !== undefined;
+    })
     .map(({ parentPath }) => NodeFs.existsSync(NodePath.join(parentPath, "outcome.json")));
 };
 
@@ -353,6 +356,7 @@ it.live(
         runtimeMode: "approval-required" | "full-access",
         binaryPath = OMO_CHECK_BIN,
         sessionScope?: Scope.Scope,
+        folder = "work",
       ) {
         const adapter = yield* OmoAdapterDriver.create({
           instanceId: ProviderInstanceId.make("omo"),
@@ -370,7 +374,7 @@ it.live(
         return yield* AdapterHarness.open(adapter, {
           model: `anthropic/${MODEL}`,
           runtimeMode,
-          cwd: NodePath.join(OMO_CHECK_DIR, "work"),
+          cwd: NodePath.join(OMO_CHECK_DIR, folder),
         }).pipe(Scope.provide(sessionScope ?? (yield* Effect.scope)));
       });
 
@@ -436,12 +440,13 @@ it.live(
       );
       Object.assign(readers.main, { reads: 0, summaries: 0 });
 
-      yield* Effect.gen(function* () {
+      const closeChatIn = Effect.fnUntraced(function* (folder: string) {
+        NodeFs.mkdirSync(NodePath.join(OMO_CHECK_DIR, folder));
         const sessionScope = yield* Scope.fork(yield* Effect.scope);
         const cleanupsAtStop = yield* Deferred.make<ReadonlyArray<boolean>>();
         // OmO's unit is the control group this check runs in.
         const unit = NodeFs.readFileSync("/proc/self/cgroup", "utf8").trim().split("/").at(-1);
-        const closing = yield* open("full-access", OMO_CHECK_BIN, sessionScope).pipe(
+        const closing = yield* open("full-access", OMO_CHECK_BIN, sessionScope, folder).pipe(
           Effect.provideService(AgentScope, {
             ...AgentScope.defaultValue(),
             wrap: ({ command, args }) => Effect.succeed({ command, args, unit }),
@@ -454,17 +459,23 @@ it.live(
         // OmO leaves a chat alone that has less than 8 KB.
         yield* (yield* closing.ensureThread()).turn("DO:fill");
         yield* Scope.close(sessionScope, Exit.void);
-        const cleanups = yield* Deferred.await(cleanupsAtStop).pipe(
+        Object.assign(readers.main, { reads: 0, summaries: 0 });
+        return yield* Deferred.await(cleanupsAtStop).pipe(
           Effect.timeout("5 minutes"),
           Effect.orElseSucceed(() => []),
         );
-        verdict(
-          "OmO finishes tidying its memory after its chat is closed",
-          cleanups.length > 0 && cleanups.every(Boolean),
-          `${String(cleanups.length)} times, ${String(cleanups.filter(Boolean).length)} over when its processes were stopped`,
-        );
-      }).pipe(Effect.scoped);
-      Object.assign(readers.main, { reads: 0, summaries: 0 });
+      }, Effect.scoped);
+      // OmO quits after two seconds, also when it has not started yet. It has a memory of its own
+      // for each folder, and does not try again in the same one for minutes.
+      let cleanups: ReadonlyArray<boolean> = [];
+      for (let n = 1; n <= 5 && cleanups.length === 0; n++) {
+        cleanups = yield* closeChatIn(`closed-${String(n)}`);
+      }
+      verdict(
+        "OmO finishes tidying its memory after its chat is closed",
+        cleanups.length > 0 && cleanups.every(Boolean),
+        `${String(cleanups.length)} times, ${String(cleanups.filter(Boolean).length)} over when its processes were stopped`,
+      );
 
       const harness = yield* open("full-access");
       const thread = yield* harness.ensureThread();
