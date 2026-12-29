@@ -6310,10 +6310,10 @@ index 00000000..c41512b4
 +};
 diff --git a/packages/provider-omo/src/server/memoryCleanup.test.ts b/packages/provider-omo/src/server/memoryCleanup.test.ts
 new file mode 100644
-index 00000000..39b22abd
+index 00000000..af11b05a
 --- /dev/null
 +++ b/packages/provider-omo/src/server/memoryCleanup.test.ts
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,150 @@
 +import * as NodeServices from "@effect/platform-node/NodeServices";
 +import { assert, it } from "@effect/vitest";
 +import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
@@ -6373,17 +6373,19 @@ index 00000000..39b22abd
 +  const cleanupPid = fileSystem
 +    .readFileString(`${directory}/pid`)
 +    .pipe(Effect.orElseSucceed(() => undefined));
-+  const endCleanup = cleanupPid.pipe(
-+    Effect.map((pid) => {
-+      if (pid === undefined) return;
-+      try {
-+        process.kill(Number(pid), "SIGTERM");
-+      } catch {
-+        // It has ended already.
-+      }
-+    }),
-+  );
-+  yield* Effect.addFinalizer(() => endCleanup);
++  const signalCleanup = (signal: NodeJS.Signals) =>
++    cleanupPid.pipe(
++      Effect.map((pid) => {
++        if (pid === undefined) return;
++        try {
++          process.kill(Number(pid), signal);
++        } catch {
++          // It has ended already.
++        }
++      }),
++    );
++  // Killed, it cannot write into the directory while that is being removed.
++  yield* Effect.addFinalizer(() => signalCleanup("SIGKILL"));
 +  const isOver = fileSystem.exists(`${directory}/over`).pipe(Effect.orDie);
 +  const wasOverAtStop = yield* Deferred.make<boolean>();
 +
@@ -6424,7 +6426,7 @@ index 00000000..39b22abd
 +  );
 +  yield* Scope.close(sessionScope, Exit.void);
 +
-+  return { wasOverAtStop, endCleanup, providerScope };
++  return { wasOverAtStop, endCleanup: signalCleanup("SIGTERM"), providerScope };
 +});
 +
 +const run = <A, E>(effect: Effect.Effect<A, E, NodeServices.NodeServices | Scope.Scope>) =>
