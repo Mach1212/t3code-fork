@@ -19,8 +19,7 @@ out=$(cd "$2" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 upstream=pingdotgg/t3code
 version=${tag#v}
-stem=t3-$version-linux-x64
-archive=$stem.tar.gz
+archive=t3-$version-linux-x64.tar.gz
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -61,6 +60,10 @@ need_tools() {
   tools_ready=yes
 }
 
+# The lockfile without the peer ranges its packages declare. Those pin nothing, and pnpm writes some
+# of them anew whenever it adds a workspace.
+pins() { awk '/^    peerDependencies:$/ { peers = 1; next } peers && /^      / { next } { peers = 0; print }'; }
+
 # A fix stands when it applies and the packages it touches still typecheck and pass their tests.
 stands() {
   local dir outside dirs
@@ -73,7 +76,9 @@ stands() {
   # Link new workspaces, but allow only additions to the lockfile's workspace importers.
   say "link the patched workspace"
   pnpm install --no-frozen-lockfile "${filters[@]}" || return 1
-  git diff -U0 "$tag" -- pnpm-lock.yaml | awk '
+  git show "$tag:pnpm-lock.yaml" | pins > "$work/pins.before"
+  pins < pnpm-lock.yaml > "$work/pins.after"
+  { git diff --no-index -U0 "$work/pins.before" "$work/pins.after" || true; } | awk '
     /^@@ / && !/@@ importers:$/ || /^-[^-]/ { print "Unexpected lockfile change:", $0; exit 1 }
   ' || return 1
 
@@ -82,7 +87,7 @@ stands() {
   say "check ${dirs[*]}"
   effect-tsgo vp check "${dirs[@]}" || return 1
   for dir in "${dirs[@]}"; do
-    case $dir in packages/*) say "test $dir"; (cd "$dir" && node --run test) || return 1 ;; esac
+    case $dir in packages/*) say "test $dir"; (cd "$dir" && vp run test) || return 1 ;; esac
   done
 }
 
@@ -159,7 +164,9 @@ else
   say "the web client, from $tag with $carried fix(es)"
   mkdir "$work/unpacked"
   tar -xzf "$work/$archive" -C "$work/unpacked"
-  client=$work/unpacked/$stem/client
+  # The archive holds one folder, whose name upstream has changed before.
+  folder=$(ls "$work/unpacked")
+  client=$work/unpacked/$folder/client
   # The release also ships public relay tracing settings not in .env.example.
   cp .env.example .env
   grep -hoE 'VITE_RELAY_OTLP_TRACES_(URL|DATASET|TOKEN):`[^`]+`' "$client"/assets/*.js |
@@ -178,12 +185,12 @@ else
   node apps/server/scripts/cli.ts build-exe
 
   say "upstream's archive with that executable and client in it"
-  cp apps/server/dist-exe/t3 "$work/unpacked/$stem/t3"
+  cp apps/server/dist-exe/t3 "$work/unpacked/$folder/t3"
   # As upstream's own packaging does: the executable finds libatomic in lib/ beside it.
-  patchelf --set-rpath '$ORIGIN/lib' "$work/unpacked/$stem/t3"
-  chmod 755 "$work/unpacked/$stem/t3"
+  patchelf --set-rpath '$ORIGIN/lib' "$work/unpacked/$folder/t3"
+  chmod 755 "$work/unpacked/$folder/t3"
   tar --hard-dereference --sort=name --owner=0 --group=0 --numeric-owner \
-    -czf "$out/$archive" -C "$work/unpacked" "$stem"
+    -czf "$out/$archive" -C "$work/unpacked" "$folder"
 
   say "upstream's smoke test of an archive"
   node scripts/smoke-cli-archive.ts --archive "$out/$archive" --expect-version "$version"

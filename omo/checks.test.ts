@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import * as NodePath from "node:path";
 
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -371,7 +371,9 @@ it.live(
         }).pipe(
           Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
             offer: (request) => Queue.offer(wakes, request).pipe(Effect.asVoid),
-            take: Queue.take(wakes),
+            take: Queue.take(wakes).pipe(
+              Effect.map((request) => ({ request, release: () => {}, settle: () => {} })),
+            ),
           }),
         );
         return yield* AdapterHarness.open(adapter, {
