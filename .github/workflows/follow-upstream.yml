@@ -26,7 +26,7 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: precision
     timeout-minutes: 40
     outputs:
       build: ${{ steps.plan.outputs.build }}
@@ -90,6 +90,9 @@ jobs:
         env:
           TAG: ${{ steps.plan.outputs.tag }}
         run: |
+          # T3 Code raises the OOM score of its agents to 300, and a test checks that. A pod of the
+          # cluster starts above it, and only root can lower it.
+          echo 0 | sudo tee "/proc/$$/oom_score_adj" > /dev/null
           set +e
           ./build.sh "$TAG" out
           code=$?
